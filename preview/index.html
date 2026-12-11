@@ -816,7 +816,7 @@ const DATE_PLACES = [['before', 'Before the clock', '<rect x="2" y="8" width="7"
   ['below', 'Below the clock', '<rect x="6" y="1.5" width="16" height="10.5" rx="2"/><rect x="8" y="14.5" width="12" height="2" rx="1"/>'],
   ['after', 'After the clock', '<rect x="2" y="3" width="14" height="12" rx="2"/><rect x="19" y="8" width="7" height="2" rx="1"/>']];
 // GNOME top bar buttons (themes.js INDICATORS): by default top right as in GNOME; with <id>Free: PosX = center,
-// PosY = top (% of the screen). Scale: 1–5 × GNOME's size, one for all four (with the DE switch) (qsScale; a11yScale/kbdScale: unused).
+// PosY = top (% of the screen). Scale: 1–5 × GNOME's size on a 4K screen (sysUnit), one for all four (with the DE switch) (qsScale; a11yScale/kbdScale: unused).
 const INDICATORS = [['a11y', 'Accessibility', 'Appears while an accessibility feature is on (or “Always Show Accessibility Menu” is set), as in GNOME.'],
   ['kbd', 'Keyboard layout', 'Appears only when two or more input sources are set up, as in GNOME.'],
   ['qs', 'Quick settings', 'Wi-Fi, sound, battery, power off, as in GNOME.']];
@@ -943,7 +943,7 @@ const SLIDERS = {
     ['kbdScale', 'Size (1× = GNOME default)', 1, 5, '', 0.05, '×'],
     ['qsPosX', 'Horizontal position', 0, 100, '', 0.1],
     ['qsPosY', 'Vertical position', 0, 100, '', 0.1],
-    ['qsScale', 'Size (1× = GNOME default)', 1, 5, '', 0.05, '×'],
+    ['qsScale', 'Size (1× = GNOME default on a 4K screen; scales with the screen)', 1, 5, '', 0.05, '×'],
     ['qsGap', 'Gap between icons', 8, 64, '', 1, ' px'],
     ...['a11y', 'kbd', 'qs'].flatMap(k => [[`${k}PadX`, 'Padding – sides', 0, 40, '', 1, ' px'],
       [`${k}PadY`, 'Padding – top and bottom', 0, 20, '', 1, ' px'], [`${k}Border`, 'Border width', 0, 8, '', 0.5, ' px'], [`${k}Radius`, 'Border radius', 0, 100, '', 1, '%']]),
@@ -995,7 +995,22 @@ const STORE = 'algdm-preview-2';
 const THEMES = Object.keys(LAYOUTS);
 const clone = o => JSON.parse(JSON.stringify(o));
 
-const SYS = window.SYSTEM_CONFIG || {};
+// Configs written before 1.0.1 left out the font weights equal to the defaults of then (clock 600, name and
+// arrow 700, the rest 400); the defaults are now 700. A missing weight of a font chosen in the config gets the
+// old default back (as extension.js migrateWeights); styleDiff now writes every weight.
+const OLD_WEIGHTS = {clock: 600, date: 400, name: 700, placeholder: 400, actions: 400, label: 400, arrow: 700};
+function migrateWeights(cfg) {
+  for (const o of [cfg, cfg?.lock]) for (const S of Object.values(o?.style ?? {})) {
+    if (!S || typeof S !== 'object') continue;
+    const w = S.weights && typeof S.weights === 'object' ? S.weights : (S.weights = {});
+    for (const [k, v] of Object.entries(OLD_WEIGHTS)) {
+      const f = S.fonts?.[k];
+      if (!(k in w) && typeof f === 'string' && f && f !== 'Outfit') w[k] = v;
+    }
+  }
+  return cfg;
+}
+const SYS = migrateWeights(window.SYSTEM_CONFIG ? JSON.parse(JSON.stringify(window.SYSTEM_CONFIG)) : {});
 const SCREENS = ['login', 'lock'];
 const SCREEN_NAME = {login: 'login', lock: 'lock screen'};
 const SCREEN_TITLE = {login: 'Login screen', lock: 'Lock screen'};
@@ -1214,13 +1229,19 @@ const screenPending = (m, a = appliedForm()) => bgPending(m)
   || canon(a[m].style[state.theme]) !== canon(sysScreen(m).style[state.theme]);
 function syncApplyState() {
   if (!applyReady) return;
-  // only a saved design (or an unchanged built-in) is applied: the list then says which one is on the system
+  // One comparison decides everything here: what Apply would leave on the system vs the system's config
+  // (both read back the same way). Equal: this is the current design, Apply has nothing to do. Only a saved
+  // design (or an unchanged built-in) is applied: the list then says which one is on the system.
   const dirty = isDirty();
-  $('#applyBtn').disabled = !!applyWait || dirty;
-  $('#applyBtn').title = dirty ? 'Save the design first: only a saved design can be applied' : '';
   const box = $('#applyState'), known = sysKnown() && window.SYSTEM_CONFIG !== null;
   const a = known ? appliedForm() : null;
   const scr = known ? SCREENS.filter(m => screenPending(m, a)) : [];
+  const what = scr.map(m => SCREEN_TITLE[m].toLowerCase());
+  if (known && state.theme !== sysTheme()) what.unshift('layout');
+  if (known && hdrPeak !== sysHdrPeak()) what.push('HDR peak');
+  const current = known && !window.ALGDM_OFF && !what.length;
+  $('#applyBtn').disabled = !!applyWait || current || dirty;
+  $('#applyBtn').title = current ? 'This design is already on this computer' : dirty ? 'Save the design first: only a saved design can be applied' : '';
   for (const b of document.querySelectorAll('#modeSeg button')) b.classList.toggle('pending', scr.includes(b.dataset.mode));
   box.hidden = !sysKnown();
   const set = (st, text) => { box.dataset.s = st; box.textContent = text; };
@@ -1230,10 +1251,8 @@ function syncApplyState() {
   if (applyFail) return set('fail', `Not applied: ${applyFail.msg}`);
   if (!known) return set('pending', 'Nothing applied on this computer yet');
   if (window.ALGDM_OFF) return set('pending', 'Switched off: this computer shows GNOME’s own screens');
-  const what = scr.map(m => SCREEN_TITLE[m].toLowerCase());
-  if (state.theme !== sysTheme()) what.unshift('layout');
-  if (hdrPeak !== sysHdrPeak()) what.push('HDR peak');
-  if (!what.length) set('ok', 'This is your current design.');
+  if (current) set('ok', 'This is your current design.');
+  else if (what.length === 1 && what[0] === 'HDR peak') set('pending', 'The HDR peak setting is not yet applied.');
   else set('pending', `This design is not yet applied.${dirty ? ' Save the design to apply it.' : ''}`);
 }
 // Apply outcome: `algdm url` writes apply-result.js next to fonts.js ({r: request id, ok, msg});
@@ -1262,12 +1281,10 @@ async function pollApply() {
 }
 addEventListener('focus', () => { if (applyWait) pollApply(); });
 async function finishApply(r) {
-  const applyWait0 = applyWait;
   applyWait = null;
   $('#applyBtn').disabled = false;
   if (r.ok) {
     await loadScript('fonts.js');  // regenerated by algdm after applying: the new system config
-    if (applyWait0?.key) localStorage.setItem(APPLIED_KEY, JSON.stringify({key: applyWait0.key, sys: sysFingerprint()}));
     refreshSys();
     syncPower();  // applying switches algdm back on
     toast(r.msg === 'relogin'
@@ -1278,7 +1295,7 @@ async function finishApply(r) {
 }
 function refreshSys() {
   for (const k of Object.keys(SYS)) delete SYS[k];
-  Object.assign(SYS, window.SYSTEM_CONFIG || {});
+  Object.assign(SYS, migrateWeights(JSON.parse(JSON.stringify(window.SYSTEM_CONFIG || {}))));
   sysNorm = null;
   renderThemeSel(); syncBg(); resolveBg().then(render);  // "(current design)" moves
 }
@@ -1660,8 +1677,11 @@ const IND_SVG = {
 // optical size of each icon (× 16 px), as themes.js iconOptical: Wi-Fi, speaker, battery fill the grid less than the accessibility figure
 const IND_OPTICAL = {a11y: [1], qs: [1.2, 1.25, 1.15]};
 // a system button's box (the DE switch too): color, padding, border, radius, background shared by all four (the qs keys)
+// GNOME px of the system buttons and the DE switch, in logical px (as themes.js sysUnit): GNOME's size × Scale
+// on a 2160 px tall screen, in proportion to the screen height on others, as everything else in the design
+const sysUnit = L => L.qsScale * logicalSize()[1] / 2160;
 function indBox(L, st, col) {
-  const u = v => snapG(v * L.qsScale / G);
+  const u = v => snapG(v * sysUnit(L));
   const padY = L.qsPadY, bw = L.qsBorder > 0 ? Math.max(hair(), u(L.qsBorder)) : 0;
   const bgOp = st.opacity.qsBg / 100;
   const bgRest = hexRgba(st.colors.qsBg, bgOp);
@@ -1683,11 +1703,12 @@ function renderIndicators(ctx) {
   const {W, H, ui, L} = ctx, st = state.style[state.theme];
   const kbdName = (String(locale()).split('-')[0] || 'en').toLowerCase();
   const auto = [];
+  const free = [];
   for (const [key, title] of INDICATORS) {
     if (!st[key] && partPreview !== 'ind-all') continue;  // editing what all four share: all shown
-    // as extension.js: GNOME sizes in device px (the screen's scale does not reach them: 1/G logical px),
-    // lengths on the grid, icon sizes in whole layer px
-    const u = v => snapG(v * L.qsScale / G), iu = v => lpx(v * L.qsScale / G);  // one size for all four (qsScale)
+    // as extension.js: GNOME sizes × Scale in proportion to the screen (sysUnit), lengths on the grid,
+    // icon sizes in whole layer px
+    const u = v => snapG(v * sysUnit(L)), iu = v => lpx(v * sysUnit(L));  // one size for all four (qsScale)
     const e = indBox(L, st, col);
     if (key === 'kbd') e.textContent = kbdName; else e.innerHTML = IND_SVG[key];
     if (key === 'qs') e.style.gap = px(u(L.qsGap));
@@ -1698,17 +1719,48 @@ function renderIndicators(ctx) {
     if (st[`${key}Free`]) {
       e.style.left = px(posX(W, indX(st[`${key}Align`], L[`${key}PosX`]), e.offsetWidth, st[`${key}Align`] ?? 'center'));
       e.style.top = px(posY(H, L[`${key}PosY`], e.offsetHeight));
+      free.push({e, x: e.offsetLeft, y: e.offsetTop, w: e.offsetWidth, h: e.offsetHeight, anchor: key === 'qs'});
     } else auto.push([key, e]);
   }
+  const bar = ui.querySelector('[data-sec=bar]');
+  if (bar && bar.style.display !== 'none' && !ctx.lock && st.barOn && st.topbarOn)
+    free.push({x: bar.offsetLeft, y: bar.offsetTop, w: bar.offsetWidth, h: bar.offsetHeight, fixed: true});
+  spreadButtons(free, W, H, L);
+  for (const it of free) if (it.e) { it.e.style.left = px(it.x); it.e.style.top = px(it.y); }
   let x = W;
   for (const [key, e] of auto.reverse()) {
-    if (x === W) x -= 3 / G;
+    if (x === W) x -= snapG(3 * logicalSize()[1] / 2160);
     x -= e.offsetWidth;
     e.style.left = px(x); e.style.top = px(3 / G);
   }
   for (const e of ui.querySelectorAll('[data-sec=topbar]')) {
     const key = INDICATORS.find(([, t]) => t === e.title)?.[0];
     if (key) indPos[key] = [indX(st[`${key}Align`], (e.offsetLeft + e.offsetWidth * {left: 0, center: .5, right: 1}[st[`${key}Align`] ?? 'center']) / W * 100), e.offsetTop / H * 100];
+  }
+}
+
+// Keeps the buttons with their own position (and the DE switch) from overlapping, as themes.js spreadButtons:
+// quick settings stays (else the first button), the others, nearest first, move away from it along the axis
+// they lie on, to a gap of 6 GNOME px
+function spreadButtons(items, W, H, L) {
+  const gap = snapG(6 * sysUnit(L));
+  const a = items.find(i => i.anchor) ?? items.find(i => !i.fixed);
+  if (!a) return;
+  const cx = i => i.x + i.w / 2, cy = i => i.y + i.h / 2;
+  const hits = (m, p) => m.x < p.x + p.w + gap && p.x < m.x + m.w + gap && m.y < p.y + p.h + gap && p.y < m.y + m.h + gap;
+  const placed = items.filter(i => i.fixed || i === a);
+  const movers = items.filter(i => !placed.includes(i))
+    .sort((p, q) => Math.hypot(cx(p) - cx(a), cy(p) - cy(a)) - Math.hypot(cx(q) - cx(a), cy(q) - cy(a)));
+  for (const m of movers) {
+    const dx = (cx(m) - cx(a)) / W, dy = (cy(m) - cy(a)) / H;
+    const across = Math.abs(dx) >= Math.abs(dy), dir = (across ? dx : dy) < 0 ? -1 : 1;
+    for (let n = 0, p; n <= placed.length && (p = placed.find(q => hits(m, q))); n++) {
+      if (across) m.x = dir > 0 ? p.x + p.w + gap : p.x - gap - m.w;
+      else m.y = dir > 0 ? p.y + p.h + gap : p.y - gap - m.h;
+    }
+    m.x = snapG(Math.min(Math.max(m.x, 0), Math.max(0, W - m.w)));
+    m.y = snapG(Math.min(Math.max(m.y, 0), Math.max(0, H - m.h)));
+    placed.push(m);
   }
 }
 
@@ -2002,7 +2054,7 @@ function renderRiver(ctx) {
   const bar = indBox(L, st, col);
   bar.style.cursor = 'pointer';
   bar.dataset.sec = 'bar';
-  bar.innerHTML = GEAR_SVG.replace('width="100%" height="100%"', `width="${lpx(16 * L.qsScale / G)}" height="${lpx(16 * L.qsScale / G)}"`);
+  bar.innerHTML = GEAR_SVG.replace('width="100%" height="100%"', `width="${lpx(16 * sysUnit(L))}" height="${lpx(16 * sysUnit(L))}"`);
   bar.onclick = () => toast('Opens the session list');
   if (lock) bar.style.display = 'none';
   ui.append(bar);
@@ -2081,8 +2133,9 @@ function styleDiff(t, m = state.mode, scr = state.scr) {
   const f = {};
   for (const [k, v] of Object.entries(st.fonts)) if (v != null && v !== STYLES[t].fonts[k]) f[k] = v;
   if (Object.keys(f).length) out.fonts = f;
+  // every weight, also the default ones: configs without them are read as old ones (migrateWeights)
   const w = {};
-  for (const [k, v] of Object.entries(st.weights)) if (v != null && v !== STYLES[t].weights[k]) w[k] = v;
+  for (const [k, v] of Object.entries(st.weights)) if (v != null) w[k] = v;
   if (Object.keys(w).length) out.weights = w;
   const sh = {};
   for (const k of SHADOW_CATS) {
@@ -3279,7 +3332,12 @@ function indicatorsField() {
     }
     syncA();
     const anch = field('Alignment', ALIGN_NAMES[BS(t)[`${key}Align`]].toLowerCase(), aseg, el('p', {}, 'The edge or center the horizontal position refers to: left is measured from the left edge, right from the right edge. The button grows with the system’s icons (Bluetooth, Night Light…): that edge stays put, the button grows away from it.', 'hint'));
-    box.append(el('p', {}, note, 'hint'), freeLab, anch, pos, ...(key === 'qs' ? [sliderRow('qsGap')] : []));
+    // the keyboard button follows the input sources live, so it can stay on with one source
+    const nSrc = window.SYSTEM_INPUT_SOURCES ?? -1;
+    const kbdNow = key !== 'kbd' || nSrc < 0 ? '' : nSrc < 2
+      ? ' This computer has one input source now, so the button stays hidden; it appears by itself when you add another (Settings → Keyboard), no new Apply needed.'
+      : ` This computer has ${nSrc} input sources, so the button shows.`;
+    box.append(el('p', {}, note + kbdNow, 'hint'), freeLab, anch, pos, ...(key === 'qs' ? [sliderRow('qsGap')] : []));
     sync();
     const one = partBlock('ind-one', `This button: ${title}`);
     one.append(lab, box);
@@ -3618,19 +3676,13 @@ function isApplied(p) {
   });
 }
 const listed = () => [...BUILTIN, ...myThemes];
-// The design on this computer, marked "(current design)" in the list: the listed ones equal to it; otherwise
-// the one last applied from here while the system config is still what that Apply left (edited since:
-// still that one); otherwise the only one with the same backgrounds (applied before this was recorded)
-const APPLIED_KEY = 'algdm-applied';
-const sysFingerprint = () => canon(window.SYSTEM_CONFIG ?? null);
+// The design on this computer, marked "(current design)" in the list: only the listed ones exactly equal to
+// it (the same comparison as the Apply state), so the mark and "This is your current design." always agree;
+// a design edited since it was applied is not the current one any more
+localStorage.removeItem('algdm-applied');  // the record of the last Apply (older versions): no longer used
 function currentDesigns() {
   if (!sysKnown() || !window.SYSTEM_CONFIG || window.ALGDM_OFF) return [];
-  const exact = listed().filter(isApplied);
-  if (exact.length) return exact;
-  const rec = JSON.parse(localStorage.getItem(APPLIED_KEY) || 'null'), p = rec?.sys === sysFingerprint() && findPreset(rec.key);
-  if (p) return [p];
-  const same = listed().filter(x => x.base === sysTheme() && SCREENS.every(m => !bgDiffers(x[m].bg, m)));
-  return same.length === 1 ? same : [];
+  return listed().filter(isApplied);
 }
 // a design loaded from outside the list (the system's): named after the listed one it equals, if any
 const nameLoaded = () => { const k = presetKey(snapshot()), p = listed().find(x => presetKey(x) === k); state.current = p ? keyOf(p) : null; };
@@ -3781,7 +3833,7 @@ $('#themeDelete').onclick = async () => {
   const i = myThemes.indexOf(p);
   myThemes.splice(i, 1); saveThemes();
   backupDeleted(p);
-  applyPreset(systemDesign() || BUILTIN[0]);
+  applyPreset(currentDesigns()[0] || systemDesign() || BUILTIN[0]);  // the listed current design, if there is one
   save(); renderThemeSel();
   toast(`Deleted “${p.name}”`, {label: 'Undo', run: () => {
     if (myThemes.some(x => x.name === p.name)) return toast(`A design named “${p.name}” exists again`);

@@ -28,7 +28,7 @@
 #   algdm hdr-peak <nits>    HDR video peak brightness on an HDR monitor (400–10000, default: 400)
 #   algdm off|on             switch the design off (GNOME's own login and lock screen) / back on; kept as is
 #   algdm status             current settings
-#   algdm diag               troubleshooting (greeter log, dconf)
+#   algdm diag               troubleshooting report for bug reports (sudo algdm diag > algdm-diag.txt)
 #   algdm preview [--lock] [theme] [png]   headless preview screenshot (no root needed; --lock: lock screen)
 #   algdm design             open the Login Screen Designer in the browser (refreshes the font list)
 #   algdm-cut <video> …      trim a video / make a seamless loop for the background (algdm-cut -h)
@@ -38,6 +38,7 @@
 set -euo pipefail
 
 UUID=algdm@azk
+ALGDM_VERSION=1.0.0
 SRC_DIR=$(dirname "$(realpath "$0")")
 # an instance installed in /usr/local/bin reaches the source via the $SHARE/src link
 [[ -d $SRC_DIR/extension ]] || SRC_DIR=$(realpath /usr/local/share/algdm/src 2>/dev/null || echo "$SRC_DIR")
@@ -61,6 +62,9 @@ DCONF_FILE=/etc/dconf/db/gdm.d/90-algdm
 # hintstyle but not hinting=false, so this rule disables hinting for these fonts.
 FC_RULE=/etc/fonts/conf.d/90-algdm-unhinted.conf
 DCONF_LOCK=/etc/dconf/db/gdm.d/locks/90-algdm
+# the greeter reads /etc/dconf/db/gdm only if its dconf profile lists system-db:gdm
+DCONF_PROFILE=/etc/dconf/profile/gdm
+PROFILE_MARK='# added by algdm (system-db:gdm for the greeter)'
 # GDM 49+: dynamic greeter user, its home (XDG_CONFIG_HOME) is here
 GREETER_CONFIG=/var/lib/gdm/seat0/config
 BIN=/usr/local/bin/algdm
@@ -248,6 +252,7 @@ EOF
     # The greeter's own user-db (migrated from old GDM) would override it: lock the keys
     install -d -m 755 "$(dirname "$DCONF_LOCK")"
     printf '/org/gnome/shell/enabled-extensions\n/org/gnome/shell/disable-user-extensions\n' > "$DCONF_LOCK"
+    ensure_gdm_profile
     compile_gdm_db
 
     # Pass monitor config (resolution, scaling) to the greeter
@@ -332,6 +337,30 @@ compile_gdm_db() {
         install -m 644 "$tmp" "$db"; rm -f "$tmp"
         detail "dconf (gdm) updated"
     fi
+}
+
+# Some distros' own greeter profile (/usr/share/dconf/profile/gdm, e.g. Arch) has only
+# user-db + file-db, so the greeter never sees /etc/dconf/db/gdm: add a profile with system-db:gdm.
+# An admin's own /etc/dconf/profile/gdm is not rewritten, only warned about.
+ensure_gdm_profile() {
+    local p=$DCONF_PROFILE base=/usr/share/dconf/profile/gdm re='^[[:space:]]*system-db:gdm[[:space:]]*$'
+    if [[ -f $p ]]; then
+        grep -qE "$re" "$p" && return 0
+        echo "Warning: $p has no 'system-db:gdm' line – the login screen won't change. Add it after 'user-db:user'." >&2
+        return 0
+    fi
+    [[ -f $base ]] && grep -qE "$re" "$base" && return 0
+    install -d -m 755 "$(dirname "$p")"
+    {
+        echo "$PROFILE_MARK"
+        if [[ -f $base ]]; then
+            awk '{print} /^[[:space:]]*user-db:/ && !d {print "system-db:gdm"; d=1}
+                 END {if (!d) print "system-db:gdm"}' "$base"
+        else
+            printf 'user-db:user\nsystem-db:gdm\n'
+        fi
+    } | put_file "$p" 644 && detail "dconf profile (gdm) → $p"
+    return 0
 }
 
 # stdin -> $1 (mode $2), only on change, atomic rename: app-menu monitors (libgnome-menu) in the
@@ -434,8 +463,11 @@ def merge(a, b):
     for k, v in b.items():
         o[k] = merge(a[k], v) if isinstance(v, dict) and isinstance(a.get(k), dict) else v
     return o
+# every font weight in the config, as the designer writes it (a config without them is read as an old one)
+W = {k: 700 for k in ('clock', 'date', 'name', 'placeholder', 'actions', 'label', 'arrow')}
 for d in defs:
     t, lo, lk = d['base'], d['login'], d['lock']
+    lo = {**lo, 'style': merge({'weights': W}, lo.get('style', {}))}
     # login: what differs from the layout's defaults; lock: login + what differs from it
     conf = {'layout': {t: lo['layout']}, 'style': {t: lo['style']},
             'lock': {'layout': {t: {**lo['layout'], **lk['layout']}}, 'style': {t: merge(lo['style'], lk['style'])}}}
@@ -494,6 +526,7 @@ cmd_launcher() {
 cmd_uninstall() {
     need_root uninstall "$@"
     rm -rf "$EXT_DST" "$FONT_DST" "$FC_RULE" "$DCONF_FILE" "$DCONF_LOCK" "$BIN" "$CUT_BIN" "$DESKTOP_APP" "$DESKTOP_URL" "$POLKIT_POLICY" "$APP_ICON" "$SHARE/src"
+    if [[ -f $DCONF_PROFILE ]] && head -n1 "$DCONF_PROFILE" | grep -qxF "$PROFILE_MARK"; then rm -f "$DCONF_PROFILE"; fi
     command -v update-desktop-database >/dev/null && update-desktop-database "$APPS" 2>/dev/null || true
     compile_gdm_db
     fc-cache -f >/dev/null 2>&1 || true
@@ -527,6 +560,18 @@ find_media() {
         for d in "$VIDEOS" "$IMAGES"; do
             [[ -f $d/$f ]] && { echo "$d/$f"; return; }
         done
+    fi
+    # same-named copies with the same content (e.g. the source folder downloaded twice) are one file:
+    # the installed copy if it is that file, else the first one
+    if [[ ${#hits[@]} -gt 1 ]]; then
+        local h same=1 d
+        for h in "${hits[@]:1}"; do cmp -s "${hits[0]}" "$h" || { same=0; break; }; done
+        if (( same )); then
+            for d in "$VIDEOS" "$IMAGES"; do
+                [[ -f $d/$f ]] && cmp -s "$d/$f" "${hits[0]}" && { echo "$d/$f"; return; }
+            done
+            echo "${hits[0]}"; return
+        fi
     fi
     case ${#hits[@]} in
         0) die "not found under $home: $f" ;;
@@ -861,7 +906,11 @@ EOF
 
 cmd_status() {
     echo "Extension: $([[ -d $EXT_DST ]] && echo installed || echo "not installed")"
-    echo "dconf:     $([[ -f $DCONF_FILE ]] && echo enabled || echo "not set")"
+    local prof=$DCONF_PROFILE; [[ -f $prof ]] || prof=/usr/share/dconf/profile/gdm
+    if [[ ! -f $DCONF_FILE ]]; then echo "dconf:     not set"
+    elif [[ -f $prof ]] && ! grep -qE '^[[:space:]]*system-db:gdm[[:space:]]*$' "$prof"; then
+        echo "dconf:     enabled, but the login screen does not read it ($prof has no system-db:gdm; sudo ./install.sh adds it)"
+    else echo "dconf:     enabled"; fi
     if [[ ! -f $CONF ]]; then
         echo "Design:    none applied yet – GNOME's own login and lock screen (make one: algdm design)"
         return 0
@@ -1024,6 +1073,13 @@ with open(out, 'w') as f:
             if fn.endswith('.desktop') and kv.get('Name') and kv.get('NoDisplay') != 'true' and kv.get('Hidden') != 'true' and kv['Name'] not in sessions:
                 sessions.append(kv['Name'])
     f.write('window.SYSTEM_SESSIONS = ' + json.dumps(sorted(sessions), ensure_ascii=False) + ';\n')
+    # the user's input sources (the keyboard button shows with two or more): -1 = unknown
+    try:
+        src = subprocess.run(['gsettings', 'get', 'org.gnome.desktop.input-sources', 'sources'], capture_output=True, text=True, timeout=5).stdout
+        n_src = src.count('(') if src.strip().startswith(('[', '@')) else -1
+    except (OSError, subprocess.SubprocessError):
+        n_src = -1
+    f.write(f'window.SYSTEM_INPUT_SOURCES = {n_src};\n')
     f.write('window.SYSTEM_AVATAR = ' + json.dumps(icon if os.access(icon, os.R_OK) and os.path.isfile(icon) else '') + ';\n')
     f.write('window.ALGDM_HANDLER = ' + ('true' if os.environ.get('ALGDM_HANDLER') else 'false') + ';\n')
     f.write('window.ALGDM_TOKEN = ' + json.dumps(os.environ.get('ALGDM_TOKEN', '')) + ';\n')
@@ -1841,16 +1897,163 @@ notify() {
         notify-send -a "Login Screen Designer" -i algdm "$1" "$2" 2>/dev/null || true
 }
 
+# Troubleshooting report for bug reports: everything about this machine that matters to algdm.
+# Read-only (changes nothing). Save it: sudo algdm diag > algdm-diag.txt
 cmd_diag() {
     need_root diag
-    echo "== dconf (gdm system db) =="
-    strings /etc/dconf/db/gdm | grep -A1 enabled-extensions || echo "not set"
-    echo "== greeter user-db =="
+    set +e +o pipefail  # a report: one failing probe must not stop the rest
+    local u=${SUDO_USER:-${PKEXEC_UID:+$(id -nu "$PKEXEC_UID")}} uid home rt
+    [[ -n $u && $u != root ]] || u=$(loginctl list-sessions --no-legend 2>/dev/null | awk '$3 != "gdm" && $3 !~ /^gdm-greeter/ {print $3; exit}')
+    uid=$(id -u "$u" 2>/dev/null); home=$(getent passwd "$u" | cut -d: -f6); rt=/run/user/$uid
+    asuser() { [[ -n $uid ]] && runuser -u "$u" -- env XDG_RUNTIME_DIR="$rt" DBUS_SESSION_BUS_ADDRESS="unix:path=$rt/bus" "$@"; }
+    sec() { printf '\n== %s ==\n' "$*"; }
+    have() { command -v "$1" >/dev/null; }
+    ind() { sed 's/^/  /'; }
+    local prof_re='^[[:space:]]*system-db:gdm[[:space:]]*$'
+
+    echo "algdm diag – $(date -Iseconds)"
+    echo "algdm $ALGDM_VERSION, run by ${u:-?}; source: $SRC_DIR$([[ -L $SHARE/src ]] && echo ' (linked working tree)')"
+
+    sec "system"
+    . /etc/os-release 2>/dev/null; echo "OS:          ${PRETTY_NAME:-?} (${ID:-?}${ID_LIKE:+, like $ID_LIKE})"
+    echo "Kernel:      $(uname -r) $(uname -m)"
+    echo "GNOME Shell: $(gnome-shell --version 2>/dev/null || echo 'not found')"
+    local gdmv; gdmv=$( { gdm --version || /usr/sbin/gdm --version; } 2>/dev/null | head -1)
+    have rpm && [[ -z $gdmv ]] && gdmv=$(rpm -q gdm 2>/dev/null)
+    have pacman && [[ -z $gdmv ]] && gdmv=$(pacman -Q gdm 2>/dev/null)
+    have dpkg-query && [[ -z $gdmv ]] && gdmv=$(dpkg-query -W -f '${Package} ${Version}' gdm3 2>/dev/null)
+    echo "GDM:         ${gdmv:-?}"
+    echo "Display mgr: $(basename "$(readlink -f /etc/systemd/system/display-manager.service 2>/dev/null)" .service)"
+    echo "Sessions:"; loginctl list-sessions --no-legend 2>/dev/null | while read -r sid _ su _; do
+        echo "  $sid $su $(loginctl show-session "$sid" -p Type -p Class -p State -p Remote --value 2>/dev/null | tr '\n' ' ')"; done
+    echo "SELinux:     $(getenforce 2>/dev/null || echo 'n/a')   AppArmor: $(cat /sys/module/apparmor/parameters/enabled 2>/dev/null || echo 'n/a')"
+    echo "Power:       $(for b in /sys/class/power_supply/*; do [[ -f $b/type ]] && printf '%s=%s(%s) ' "${b##*/}" "$(cat "$b/type")" "$(cat "$b/online" "$b/status" 2>/dev/null | head -1)"; done)"
+
+    sec "dependencies"
+    local c
+    for c in mpv ffmpeg ffprobe python3 dconf gsettings gnome-extensions file fc-list fc-cache pkexec xdg-open xdg-mime xdg-user-dir notify-send gdbus runuser vainfo; do
+        printf '  %-17s %s\n' "$c" "$(command -v "$c" || echo MISSING)"
+    done
+    echo "  mpv:    $(mpv --version 2>/dev/null | head -1)"
+    echo "  ffmpeg: $(ffmpeg -version 2>/dev/null | head -1)"
+    echo "  python: $(python3 --version 2>&1); gi: $(cd / && python3 -I -c 'import gi; gi.require_version("Gio", "2.0"); from gi.repository import Gio; print("ok")' 2>&1 | tail -1)"
+
+    sec "GPU and video decoding"
+    have lspci && lspci -nnk 2>/dev/null | grep -A3 -E 'VGA|3D|Display' | ind
+    if have vainfo; then
+        echo "  VA-API (as $u):"; { asuser vainfo 2>&1 || vainfo 2>&1; } | grep -E 'Driver version|VAProfileVP9|VAProfileAV1|VAProfileHEVC|error' | ind
+    else echo "  vainfo not installed (libva-utils): hardware decoding not checked"; fi
+    echo "  mpv hwdec: $(mpv --hwdec=help 2>/dev/null | grep -oE '^ +[a-z0-9-]+' | sort -u | tr -d ' ' | tr '\n' ' ')"
+
+    sec "displays"
+    local m
+    for m in "$home/.config/monitors.xml" "$GREETER_CONFIG/monitors.xml" /var/lib/gdm/.config/monitors.xml; do
+        [[ -f $m ]] || { echo "  $m: missing"; continue; }
+        # the user's file read with their permissions (a root read could follow a planted symlink)
+        local rd=(cat --); [[ $m == "$home"/* ]] && rd=(asuser cat --)
+        echo "  $m:"; "${rd[@]}" "$m" 2>/dev/null | python3 -I -c "$(cat <<'PYEOF'
+import sys, xml.etree.ElementTree as ET
+try: root = ET.parse(sys.stdin).getroot()
+except Exception as e: sys.exit(f'  unreadable ({e})')
+for c in root.iter('configuration'):
+    for lm in c.iter('logicalmonitor'):
+        mon = lm.find('monitor')
+        mode = mon.find('mode') if mon is not None else None
+        g = lambda e, k: (e.findtext(k) if e is not None else '') or ''
+        print(f"  {g(mon.find('monitorspec') if mon is not None else None, 'connector')} {g(mode, 'width')}x{g(mode, 'height')}@{g(mode, 'rate')} "
+              f"scale {g(lm, 'scale') or 1} primary={g(lm, 'primary') or 'no'} colormode={g(mon, 'colormode') or '-'}")
+PYEOF
+)" 2>&1 | ind
+    done
+
+    sec "algdm files"
+    local f
+    for f in "$BIN" "$CUT_BIN" "$EXT_DST" "$CONF" "$DCONF_FILE" "$DCONF_LOCK" "$DCONF_PROFILE" "$POLKIT_POLICY" "$DESKTOP_URL" "$DESKTOP_APP" "$APP_ICON" "$FC_RULE" "$SHARE/src"; do
+        if [[ -e $f ]]; then printf '  ok       %s %s\n' "$f" "$(stat -c '%U:%G %a' "$f")"; else printf '  missing  %s\n' "$f"; fi
+    done
+    [[ $(realpath "$BIN" 2>/dev/null) == "$(realpath "$0")" ]] || cmp -s "$BIN" "$(realpath "$0")" || echo "  !! $BIN differs from this algdm (run sudo ./install.sh)"
+    echo "  extension: $(python3 -I -c 'import json,sys; m=json.load(open(sys.argv[1])); print("shell-version", m.get("shell-version"), "version", m.get("version"))' "$EXT_DST/metadata.json" 2>&1)"
+    diff -rq "$EXT_SRC" "$EXT_DST" >/dev/null 2>&1 || echo "  !! installed extension differs from the source (run sudo ./install.sh)"
+    echo "  videos: $(ls -l --block-size=M "$VIDEOS" 2>/dev/null | awk 'NR>1 {printf "%s(%s) ", $9, $5}')"
+    echo "  images: $(ls "$IMAGES" 2>/dev/null | tr '\n' ' ')"
+
+    sec "greeter dconf"
+    local prof=$DCONF_PROFILE; [[ -f $prof ]] || prof=/usr/share/dconf/profile/gdm
+    echo "profile $prof:"; sed 's/^/  /' "$prof" 2>/dev/null || echo "  (none)"
+    grep -qE "$prof_re" "$prof" 2>/dev/null || echo "  !! no system-db:gdm – /etc/dconf/db/gdm is ignored by the greeter"
+    echo "system db keys (/etc/dconf/db/gdm.d):"; cat /etc/dconf/db/gdm.d/*algdm* 2>/dev/null | ind
+    echo "  enabled-extensions as the greeter sees it: $(DCONF_PROFILE=$prof dconf read /org/gnome/shell/enabled-extensions 2>&1)"
+    echo "  disable-user-extensions: $(DCONF_PROFILE=$prof dconf read /org/gnome/shell/disable-user-extensions 2>&1)"
     local db=$GREETER_CONFIG/dconf/user
-    if [[ -f $db ]]; then strings "$db" | grep -i -A2 extension || echo "no extension keys"; else echo "missing ($db)"; fi
-    echo "== greeter log (current boot) =="
-    journalctl -b --no-pager -o cat _COMM=gnome-shell | grep -i -E 'algdm|extension|JS ERROR' | head -40
-    journalctl -b --no-pager -o cat _COMM=mpv | head -10
+    echo "greeter user-db $db: $([[ -f $db ]] && { strings "$db" | grep -i -A2 extension | tr '\n' ' '; } || echo missing)"
+    local gp; gp=$(pgrep -f 'gnome-shell.*--mode=gdm' | head -1)
+    if [[ -n $gp ]]; then
+        echo "greeter process $gp env:"; tr '\0' '\n' <"/proc/$gp/environ" 2>/dev/null | grep -E '^(XDG_DATA_DIRS|XDG_CONFIG_HOME|DCONF_PROFILE|XDG_SESSION_TYPE|USER)=' | ind
+        tr '\0' '\n' <"/proc/$gp/environ" 2>/dev/null | grep '^XDG_DATA_DIRS=' | grep -q '/usr/local/share' || echo "  !! XDG_DATA_DIRS lacks /usr/local/share: the greeter cannot find the extension"
+    else echo "greeter process: not running now (normal while logged in)"; fi
+
+    sec "user session ($u)"
+    echo "  enabled-extensions: $(asuser gsettings get org.gnome.shell enabled-extensions 2>&1)"
+    echo "  disable-user-extensions: $(asuser gsettings get org.gnome.shell disable-user-extensions 2>&1)"
+    echo "  extension info: $(asuser gnome-extensions info "$UUID" 2>&1 | grep -E 'State|Enabled|Path' | tr '\n' ' ')"
+    echo "  algdm:// handler: $(asuser xdg-mime query default x-scheme-handler/algdm 2>&1)"
+    echo "  designer state: $(ls -d "$home/.local/share/algdm/designer" "$SRC_DIR/preview/fonts.js" 2>/dev/null | tr '\n' ' ')"
+
+    sec "config ($CONF)"
+    if [[ -f $CONF ]]; then
+        python3 -I - "$CONF" "$VIDEOS" <<'PYEOF' 2>&1
+import json, os, subprocess, sys
+p, vdir = sys.argv[1:]
+try:
+    c = json.load(open(p))
+except Exception as e:
+    print(f'  !! not valid JSON: {e}'); sys.exit()
+print('  ' + json.dumps(c, ensure_ascii=False, indent=1).replace('\n', '\n  '))
+seen = set()
+for name, d in (('login', c), ('lock', {**c, **c.get('lock', {})})):
+    for k in ('video', 'image', 'ecoImage'):
+        f = d.get(k)
+        if not f or f in seen:
+            continue
+        seen.add(f)
+        path = f if f.startswith('/') else os.path.join(vdir, f)
+        if not os.path.isfile(path):
+            print(f'  !! {name} {k}: file not found: {path}'); continue
+        info = f'{os.path.getsize(path) / 1e6:.1f} MB'
+        if k == 'video':
+            try:
+                info += ' ' + subprocess.run(['ffprobe', '-v', 'error', '-select_streams', 'v:0', '-show_entries',
+                    'stream=codec_name,width,height,pix_fmt,color_transfer,r_frame_rate', '-of', 'csv=p=0', path],
+                    capture_output=True, text=True, timeout=20).stdout.strip()
+            except Exception as e:
+                info += f' (ffprobe: {e})'
+        print(f'  {name} {k}: {path} – {info}')
+fams = {v for d in [c, c.get('lock', {})] for st in (d.get('style') or {}).values() if isinstance(st, dict)
+        for v in (st.get('fonts') or {}).values() if isinstance(v, str)}
+have = set(subprocess.run(['fc-list', '--format', '%{family[0]}\n'], capture_output=True, text=True).stdout.splitlines())
+missing = sorted(fams - have)
+print(f"  fonts: {', '.join(sorted(fams)) or 'defaults'}" + (f"  !! not installed system-wide: {', '.join(missing)}" if missing else ''))
+PYEOF
+    else echo "  none (no design applied yet)"; fi
+
+    sec "last apply log"
+    # the user's own file: read with their permissions (a root read could follow a planted symlink)
+    asuser tail -n 15 -- "$rt/algdm-apply.log" 2>/dev/null | ind || echo "  none"
+
+    sec "journal: gnome-shell, algdm lines (this boot)"
+    journalctl -b --no-pager -o short-monotonic _COMM=gnome-shell 2>/dev/null | grep -i -E 'algdm|JS ERROR|extension.*(error|fail)' | tail -60
+    sec "journal: gnome-shell, algdm lines (previous boot)"
+    journalctl -b -1 --no-pager -o short-monotonic _COMM=gnome-shell 2>/dev/null | grep -i -E 'algdm|JS ERROR' | tail -30
+    sec "journal: mpv (this boot)"
+    journalctl -b --no-pager -o short-monotonic _COMM=mpv 2>/dev/null | tail -30
+    sec "journal: gdm (this boot)"
+    journalctl -b --no-pager -o short-monotonic -u gdm -u display-manager 2>/dev/null | tail -30
+    sec "journal: denials mentioning mpv / gnome-shell (this boot)"
+    journalctl -b --no-pager -o cat 2>/dev/null | grep -E 'avc: +denied|apparmor="DENIED"' | grep -E 'mpv|gnome-shell|algdm' | tail -15
+    sec "crashes (gnome-shell, mpv)"
+    have coredumpctl && coredumpctl list --no-pager gnome-shell mpv 2>/dev/null | tail -8
+    echo
+    echo "End of report. Check it for anything private before you share it (user name, file paths)."
 }
 
 case ${1:-} in

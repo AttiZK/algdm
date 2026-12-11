@@ -65,7 +65,7 @@ const AVATAR_LAYOUT = {avatarSize: 96, avatarGap: 16, avatarBorder: 0, avatarRad
 // <id>Free false); with <id>Free: PosX = the button's <id>Align point (left edge / center / right edge),
 // PosY its top (% of the screen). The buttons' content is the system's (which icons the quick settings
 // show depends on the machine), so an edge anchor keeps that edge where the designer puts it.
-// Scale: 1–5 × GNOME's size, one for all four (with the DE switch) (qsScale; a11yScale/kbdScale: unused, older configs).
+// Scale: 1–5 × GNOME's size on a 4K screen (sysUnit), one for all four (with the DE switch) (qsScale; a11yScale/kbdScale: unused, older configs).
 export const INDICATORS = [['a11y', 'a11y'], ['kbd', 'keyboard'], ['qs', 'quickSettings']];
 // Optical size of GNOME's status icons (× the 16 px icon size). They share a 16 px grid but not the same
 // ink: the accessibility figure and the wired-network blocks fill it, the speaker, Bluetooth rune, Wi-Fi fan,
@@ -475,6 +475,44 @@ class ThemeBase {
             padX: this.L.qsPadX, padY: this.L.qsPadY, border: this.L.qsBorder, radius: this.L.qsRadius ?? 100, gap: this.L[`${key}Gap`] ?? 0,
             bg: this.st.colors.qsBg, bgOpacity: this.st.opacity.qsBg / 100, line: this.col('qsLine'),
         }));
+    }
+
+    // Layer px per GNOME px of the system buttons and the DE switch: GNOME's size × Scale on a 2160 px
+    // tall screen (device px), in proportion to the screen height on others, as everything else in the
+    // design (theme units: H / 1080). Fixed GNOME px would be twice as big, relative to the screen, on a
+    // 1080 px screen as on a 2160 px one, and buttons placed side by side there would overlap.
+    sysUnit() {
+        return this.L.qsScale * this.H / 2160;
+    }
+
+    // Keeps the buttons with their own position (and the DE switch) from overlapping: the screen's
+    // aspect ratio (positions % of the width, sizes by the height) or a design's own close placement can
+    // bring them together. Quick settings stays where it is (the starting point; else the first button),
+    // the others, nearest first, move away from it along the axis they lie on, to a gap of 6 GNOME px.
+    // items: {x, y, w, h, fixed?, anchor?}; x/y are updated. As the designer's spreadButtons.
+    spreadButtons(items) {
+        const gap = snap(6 * this.sysUnit());
+        const a = items.find(i => i.anchor) ?? items.find(i => !i.fixed);
+        if (!a)
+            return;
+        const cx = i => i.x + i.w / 2, cy = i => i.y + i.h / 2;
+        const hits = (m, p) => m.x < p.x + p.w + gap && p.x < m.x + m.w + gap && m.y < p.y + p.h + gap && p.y < m.y + m.h + gap;
+        const placed = items.filter(i => i.fixed || i === a);
+        const movers = items.filter(i => !placed.includes(i))
+            .sort((p, q) => Math.hypot(cx(p) - cx(a), cy(p) - cy(a)) - Math.hypot(cx(q) - cx(a), cy(q) - cy(a)));
+        for (const m of movers) {
+            const dx = (cx(m) - cx(a)) / this.W, dy = (cy(m) - cy(a)) / this.H;
+            const across = Math.abs(dx) >= Math.abs(dy), dir = (across ? dx : dy) < 0 ? -1 : 1;
+            for (let n = 0, p; n <= placed.length && (p = placed.find(q => hits(m, q))); n++) {
+                if (across)
+                    m.x = dir > 0 ? p.x + p.w + gap : p.x - gap - m.w;
+                else
+                    m.y = dir > 0 ? p.y + p.h + gap : p.y - gap - m.h;
+            }
+            m.x = snap(Math.min(Math.max(m.x, 0), Math.max(0, this.W - m.w)));
+            m.y = snap(Math.min(Math.max(m.y, 0), Math.max(0, this.H - m.h)));
+            placed.push(m);
+        }
     }
 
     // lock screen: GNOME's notification/media box goes here
@@ -1166,8 +1204,8 @@ class RiverTheme extends ThemeBase {
         // DE switch: gear opening GDM's session list (login screen only, with more than one session).
         // One of the system buttons: their size, box and colors (the qs keys), shown with them (topbarOn).
         if (!this.ctx.lock && this.st.barOn && this.st.topbarOn && this.ctx.actions.sessions().length > 1) {
-            const u = v => snap(v * L.qsScale / GRID);
-            const gear = new St.Icon({icon_name: 'emblem-system-symbolic', icon_size: Math.round(16 * L.qsScale / GRID),
+            const D = this.sysUnit(), u = v => snap(v * D);
+            const gear = new St.Icon({icon_name: 'emblem-system-symbolic', icon_size: Math.round(16 * D),
                 style: `color: ${this.col('qs')}; margin: 0; padding: 0;`});
             this.gearBtn = button(gear, () => this.toggleSessionMenu(), {can_focus: true, accessible_name: TEXT.session()});
             this.gearBtn.set_style(this._gearStyle(false, u));

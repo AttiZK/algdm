@@ -12,6 +12,7 @@ import Shell from 'gi://Shell';
 import Pango from 'gi://Pango';
 
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
+import {getInputSourceManager} from 'resource:///org/gnome/shell/ui/status/keyboard.js';
 import * as SystemActions from 'resource:///org/gnome/shell/misc/systemActions.js';
 import * as ScreenShield from 'resource:///org/gnome/shell/ui/screenShield.js';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
@@ -87,6 +88,7 @@ function loadConfig() {
         cfg = {...DEFAULTS};
     }
     migrateLayoutKeys(cfg);
+    migrateWeights(cfg);
     if (!THEMES[cfg.theme]) {
         log(`unknown layout: ${cfg.theme}, using river`);
         cfg.theme = 'river';
@@ -111,6 +113,37 @@ function migrateLayoutKeys(cfg) {
     }
     if (cfg.theme === 'sea' || cfg.theme === 'campfire')
         cfg.theme = 'river';
+}
+
+// Configs written before 1.0.1 left out the font weights equal to the defaults of then (clock 600, name and
+// arrow 700, the rest 400); the defaults are now 700. A missing weight of a font chosen in the config gets the
+// old default back; one with no font chosen stays 700 (the old default font, Outfit, was bold). The designer
+// now writes every weight, so this only touches old configs. As the designer's migrateWeights.
+// whether GNOME shows a top bar button. The keyboard one: GNOME hides it with one input source (unless an
+// IBus source has a menu), but its hide can be missed (the top bar re-shows containers, the labels are
+// rebuilt hidden), so it also needs a shown layout label: never an empty frame
+function indicatorShown(id, ind) {
+    if (!ind.visible)
+        return false;
+    if (id !== 'keyboard')
+        return true;
+    return ind._container?.get_children().some(c => c.visible) ?? true;
+}
+
+const OLD_WEIGHTS = {clock: 600, date: 400, name: 700, placeholder: 400, actions: 400, label: 400, arrow: 700};
+function migrateWeights(cfg) {
+    for (const o of [cfg, cfg.lock]) {
+        for (const S of Object.values(o?.style ?? {})) {
+            if (!S || typeof S !== 'object')
+                continue;
+            const w = S.weights && typeof S.weights === 'object' ? S.weights : (S.weights = {});
+            for (const [k, v] of Object.entries(OLD_WEIGHTS)) {
+                const f = S.fonts?.[k];
+                if (!(k in w) && typeof f === 'string' && f && f !== 'Outfit')
+                    w[k] = v;
+            }
+        }
+    }
 }
 
 // Lock screen layout: places the dialog's children where the theme wants them
@@ -562,7 +595,6 @@ export default class AlgdmExtension extends Extension {
         const panel = Main.panel;
         if (!panel?.statusArea || !this._theme)
             return;
-        const K = this._K ?? 1;
         const auto = [];
         for (const spec of this._theme.indicatorSpecs()) {
             let ind = panel.statusArea[spec.id];
@@ -580,15 +612,31 @@ export default class AlgdmExtension extends Extension {
             box.get_parent()?.remove_child(box);
             this._ui.add_child(box);
             // the frame is on the container: show it only while GNOME shows the button (the keyboard
-            // button hides with one input source, the accessibility one when its menu is off)
-            const syncShown = () => { box.visible = ind.visible; };
+            // button hides with one input source, the accessibility one when its menu is off). The top bar
+            // shows containers on its own (session mode change), so a show is checked too; the keyboard
+            // button follows the input sources live (one added after Apply makes it appear)
+            const syncShown = () => {
+                const on = indicatorShown(spec.id, ind);
+                if (box.visible !== on)
+                    box.visible = on;
+            };
+            let syncId = 0;
+            const syncLater = () => {
+                // after GNOME's own handlers (they rebuild the labels, then show the current one)
+                if (!syncId)
+                    syncId = GLib.idle_add(GLib.PRIORITY_DEFAULT, () => { syncId = 0; syncShown(); return GLib.SOURCE_REMOVE; });
+            };
             syncShown();
             ind.connectObject('notify::visible', syncShown, this);
-            // GNOME sizes × Scale in device px, as GNOME draws them at 100%: the display scale does not
-            // reach them, so the user's own scaling (the lock screen runs in their session) leaves them
-            // as big as on the login screen; in layer units (device px / ceil(scale) = logical × K / scale)
-            // lengths on the device grid; icon sizes in whole layer px (St rounds them)
-            const D = spec.scale * K / (this._scale ?? 1);
+            box.connectObject('notify::visible', syncShown, this);
+            if (spec.id === 'keyboard')
+                getInputSourceManager().connectObject('sources-changed', syncLater, 'current-source-changed', syncLater,
+                    'keymap-changed', syncLater, this);
+            // GNOME sizes × Scale, in proportion to the screen like the rest of the design (themes.js sysUnit:
+            // GNOME's own size on a 2160 px tall screen): the same picture on every resolution and display
+            // scale, and the login and lock screens match; lengths on the device grid; icon sizes in whole
+            // layer px (St rounds them)
+            const D = this._theme.sysUnit();
             const u = v => snap(v * D), iu = v => Math.round(v * D);
             // box: padding, background, border (spec.padX/padY/border in GNOME px; hover: background + 17% white)
             const rgba = (hex, a) => `rgba(${[1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16)).join(',')},${+a.toFixed(3)})`;
@@ -723,19 +771,17 @@ export default class AlgdmExtension extends Extension {
             ind.connectObject('notify::hover', restyle, this);
             ind.menu?.connectObject('open-state-changed', restyle, this);
             const stop = () => {
+                if (syncId)
+                    GLib.source_remove(syncId);
+                syncId = 0;
                 if (regapId)
                     GLib.source_remove(regapId);
                 regapId = 0;
             };
             const entry = {ind, box, styled, own, watched, stop, spec, edge: u(3) / spec.scale};
             if (spec.free) {
-                const place = () => {
-                    const [, w] = box.get_preferred_width(-1);
-                    const [, h] = box.get_preferred_height(-1);
-                    box.set_position(this._theme.posX(spec.posX, w, spec.align), this._theme.posY(spec.posY, h));
-                };
+                const place = () => this._placeFreeIndicators();
                 box.connectObject('notify::width', place, 'notify::height', place, 'notify::visible', place, this);
-                place();
             } else {
                 auto.push(entry);
                 box.connectObject('notify::width', () => this._placeAutoIndicators(), 'notify::visible', () => this._placeAutoIndicators(), this);
@@ -744,6 +790,9 @@ export default class AlgdmExtension extends Extension {
         }
         this._autoIndicators = auto;
         this._placeAutoIndicators();
+        this._theme.gearBtn?.connectObject('notify::width', () => this._placeFreeIndicators(),
+            'notify::height', () => this._placeFreeIndicators(), this);
+        this._placeFreeIndicators();
         // a session mode change (e.g. entering the lock screen) rebuilds the top bar and takes them back
         // (the panel's handler is connected earlier, so this one runs after it)
         if (this._borrowed.length) {
@@ -752,14 +801,15 @@ export default class AlgdmExtension extends Extension {
                 // re-enabled extensions (e.g. Dash to Panel) may rebuild right now
                 if (!Main.sessionMode.isLocked && !Main.sessionMode.isGreeter)
                     return;
-                for (const {box, ind} of this._borrowed ?? []) {
+                for (const {box, ind, spec} of this._borrowed ?? []) {
                     if (box.get_parent() !== this._ui) {
                         box.get_parent()?.remove_child(box);
                         this._ui.add_child(box);
                     }
-                    box.visible = ind.visible;
+                    box.visible = indicatorShown(spec.id, ind);
                 }
                 this._placeAutoIndicators();
+                this._placeFreeIndicators();
             }, this);
         }
         log(`top bar buttons (display scale ${this._scale ?? 1}): ${this._borrowed.map(b => `${b.spec.id}${b.spec.free ? ` @${b.spec.posX}%/${b.spec.posY}%` : ''}`).join(', ') || 'none'}`);
@@ -779,6 +829,31 @@ export default class AlgdmExtension extends Extension {
             x -= w;
             box.set_position(snap(x), snap(edge));
         }
+    }
+
+    // buttons with their own position: at their % position, kept apart (themes.js spreadButtons)
+    _placeFreeIndicators() {
+        const th = this._theme;
+        if (!th)
+            return;
+        const items = [];
+        for (const {box, spec} of this._borrowed ?? []) {
+            if (!spec.free || !box.visible)
+                continue;
+            const [, w] = box.get_preferred_width(-1);
+            const [, h] = box.get_preferred_height(-1);
+            items.push({box, w, h, x: th.posX(spec.posX, w, spec.align), y: th.posY(spec.posY, h), anchor: spec.id === 'quickSettings'});
+        }
+        const gear = th.gearBtn;
+        if (gear?.visible && gear.get_parent()) {
+            const [x, y] = gear.get_position();
+            const [, w] = gear.get_preferred_width(-1);
+            const [, h] = gear.get_preferred_height(-1);
+            items.push({x, y, w, h, fixed: true});
+        }
+        th.spreadButtons(items);
+        for (const it of items)
+            it.box?.set_position(it.x, it.y);
     }
 
     // give the buttons back to the top bar (before the theme layer is destroyed)
@@ -814,6 +889,7 @@ export default class AlgdmExtension extends Extension {
         this._borrowed = [];
         this._autoIndicators = [];
         Main.sessionMode.disconnectObject(this);
+        getInputSourceManager().disconnectObject(this);
         // rebuilding the whole top bar also pulls back what other extensions moved out of it
         // (Dash to Panel: date, app menu…), so only when a button really has no home
         if (!orphans)

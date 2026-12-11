@@ -1,7 +1,7 @@
 {
   "uuid": "algdm@azk",
   "name": "Animated Login for GDM",
-  "description": "Animated login (GDM) and lock screen: campfire / sea theme, with a separate video or image background for each screen.",
+  "description": "Animated login (GDM) and lock screen with video backgrounds, designed in a browser-based editor.",
   "shell-version": ["50", "51"],
   "session-modes": ["gdm", "user", "unlock-dialog"],
   "version": 1

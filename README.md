@@ -65,6 +65,16 @@ Open the designer with `algdm design`, pick a design and click **Apply to system
 - Log out to see the result.
 - To get GNOME's own screens back, use the on/off switch in the designer.
 
+## Troubleshooting
+
+If something does not work, create a report and attach it to your GitHub issue:
+
+```sh
+sudo algdm diag > algdm-diag.txt
+```
+
+It changes nothing on your system. Check it for anything private (user name, file paths) before you share it.
+
 ## Video credits
 
 - Winter forest: [KATRIN BOLOVTSOVA on Pexels](https://www.pexels.com/hu-hu/video/ho-tajkep-idojaras-erdo-6650296/)
