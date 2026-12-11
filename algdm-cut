@@ -1,0 +1,212 @@
+#!/usr/bin/env bash
+# algdm-cut – trim a video and/or make a seamless loop for algdm: no audio, VP9 WebM (hardware-decoded on most
+# GPUs since ~2016, so the background uses little CPU); 10-bit sources stay 10-bit, 8-bit stay 8-bit, HDR tags are kept.
+#
+# Usage: algdm-cut input [START END] [options] [output_dir]
+#   input       a path, or a bare file name searched in your home folder
+#   START END   trim in seconds (decimal or mm:ss / hh:mm:ss); omitted: the whole video
+#   -f A B      trim by frame number (frame B is not included)
+#   -l SEC      seamless loop: the end crossfades into the start over SEC seconds (output = length − SEC)
+#   -q 1–100    quality (default: 50). Internally VP9 CRF = 56 − 0.46·q: 100 → 10 (near lossless),
+#               80 → 19, 50 → 33, 30 → 42 (strong compression)
+#   -b RATE     average bitrate, e.g. 8M or 5000k (±30% on short clips). Together with -q: upper limit.
+#   -r HEIGHT   output height in pixels (e.g. 2160, 1440, 1080, 720); width follows the aspect ratio,
+#               never upscaled. Lower = less decoding work, longer laptop battery life
+#   -p 0–5      encoder speed (default: 2); lower = slower, but smaller file at the same quality
+#   -y          overwrite an existing output
+#   -n          keep an existing output: the new one gets a numbered name (_2, _3, …)
+#   --size B --mtime S   which of several same-named files is meant (bytes, seconds since 1970)
+#   --frame SEC save the frame shown at SEC seconds as a WebP image instead (with -r: at that height)
+#   output_dir  where to save (default: the input's directory, ~/Videos if that is read-only; created if missing)
+#
+# Examples: algdm-cut vid.mp4 12.5 20 -q 40 -r 1080
+#           algdm-cut "vid.mp4" -f 200 400 -l 1 -q 60 ~/Videos
+#           algdm-cut lake.mp4 -l 1
+#           algdm-cut lake.mp4 --frame 12.4 -r 1080 ~/Pictures
+# Then: algdm video <output>, or pick it in the Login Screen Designer.
+set -euo pipefail
+export LC_NUMERIC=C  # decimal point in printf, whatever the locale
+
+usage() { sed -n '4,/^# Then:/p' "$0" | sed 's/^# \{0,1\}//'; }
+die() { echo "algdm-cut: $*" >&2; exit 1; }
+
+for c in ffmpeg ffprobe; do command -v "$c" >/dev/null || die "missing: $c (install ffmpeg with your package manager)"; done
+[[ $(ffmpeg -hide_banner -encoders 2>/dev/null) == *libvpx-vp9* ]] || die "this ffmpeg has no libvpx-vp9 encoder"
+
+in="" frames="" loop="" res="" q=50 qset="" rate="" preset=2 over="" keep="" outdir="" pos=() want_size="" want_mtime="" shot=""
+while (( $# )); do
+    case $1 in
+        -h|--help) usage; exit 0 ;;
+        -f) (( $# >= 3 )) || die "-f needs two frame numbers"; frames="$2 $3"; shift 3 ;;
+        -l) loop=${2:?}; shift 2 ;;
+        -q) q=${2:?}; qset=1; shift 2 ;;
+        -r) res=${2:?}; res=${res%[pP]}; shift 2 ;;
+        -b) rate=${2:?}; shift 2 ;;
+        -p) preset=${2:?}; shift 2 ;;
+        -y) over=1; shift ;;
+        -n) keep=1; shift ;;
+        --size) want_size=${2:?}; shift 2 ;;
+        --mtime) want_mtime=${2:?}; shift 2 ;;
+        --frame) shot=${2:?}; shift 2 ;;
+        -?*) die "unknown option: $1 (help: algdm-cut -h)" ;;
+        *) pos+=("$1"); shift ;;
+    esac
+done
+
+# positional: input, optional START END (times), then output dir
+(( ${#pos[@]} )) || { usage >&2; exit 1; }
+in=${pos[0]}; pos=("${pos[@]:1}")
+istime() { [[ $1 =~ ^[0-9]+(:[0-9]+){0,2}(\.[0-9]+)?$ ]]; }
+times=()
+while (( ${#pos[@]} )) && istime "${pos[0]}"; do times+=("${pos[0]}"); pos=("${pos[@]:1}"); done
+(( ${#pos[@]} <= 1 )) || die "too many arguments: ${pos[*]}"
+outdir=${pos[0]:-$(dirname "$in")}
+(( ${#times[@]} == 0 || ${#times[@]} == 2 )) || die "a time range needs both START and END"
+[[ -n $frames && ${#times[@]} == 2 ]] && die "use either -f frames or seconds, not both"
+# bare name (the browser designer only knows the file name): search the home folder and mounted drives
+if [[ ! -e $in && $in != */* ]]; then
+    pat=${in//\\/\\\\}; pat=${pat//\[/\\[}; pat=${pat//]/\\]}; pat=${pat//\*/\\*}; pat=${pat//\?/\\?}  # literal name for find -name
+    mapfile -t hits < <({ find "$HOME" -maxdepth 8 -type f -name "$pat" -not -path '*/.*'
+        for m in "/run/media/$USER" "/media/$USER"; do [[ -d $m ]] && find "$m" -maxdepth 5 -type f -name "$pat" -not -path '*/.*'; done
+    } 2>/dev/null)
+    # not in home: an installed algdm background
+    (( ${#hits[@]} )) || [[ ! -f /usr/local/share/algdm/videos/$in ]] || hits=("/usr/local/share/algdm/videos/$in")
+    # several: the one with the same size, then the same modification time (as the browser saw the file)
+    if (( ${#hits[@]} > 1 )) && [[ $want_size =~ ^[0-9]+$ ]]; then
+        same=(); for h in "${hits[@]}"; do [[ $(stat -c %s "$h") == "$want_size" ]] && same+=("$h"); done
+        (( ${#same[@]} )) && hits=("${same[@]}")
+    fi
+    if (( ${#hits[@]} > 1 )) && [[ $want_mtime =~ ^[0-9]+$ ]]; then
+        same=(); for h in "${hits[@]}"; do t=$(stat -c %Y "$h"); (( t - want_mtime < 3 && want_mtime - t < 3 )) && same+=("$h"); done
+        (( ${#same[@]} )) && hits=("${same[@]}")
+    fi
+    case ${#hits[@]} in
+        0) die "$in was not found in your home folder or on a mounted drive. Move it into your home folder (e.g. $(xdg-user-dir VIDEOS 2>/dev/null | sed "s|^$HOME|~|" || echo "~/Videos")) and try again." ;;
+        1) in=${hits[0]} ;;
+        *) die "several files are called $in ($(printf '%s, ' "${hits[@]%/*}" | sed "s|$HOME|~|g; s/, $//")). Rename one and try again." ;;
+    esac
+    [[ -n ${pos[0]:-} ]] || outdir=$(dirname "$in")
+fi
+[[ -f $in ]] || die "no such file: $in"
+
+[[ $q =~ ^[0-9]+$ ]] && (( q >= 1 && q <= 100 )) || die "-q must be 1–100"
+[[ $preset =~ ^[0-9]+$ ]] && (( preset <= 5 )) || die "-p must be 0–5"
+[[ -z $rate || $rate =~ ^[0-9]+(\.[0-9]+)?[kKmM]?$ ]] || die "-b e.g. 8M or 5000k"
+[[ -z $res || ( $res =~ ^[0-9]+$ && res -ge 144 && res -le 4320 ) ]] || die "-r needs a height in pixels, 144–4320 (e.g. 1080)"
+[[ -z $loop || $loop =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "-l needs seconds, e.g. 1 or 0.5"
+[[ -z $shot || $shot =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "--frame needs seconds, e.g. 12.4"
+
+# output folder: given, or the input's (~/Videos if that is read-only); file name with _2, _3… if -n and taken
+outpath() {  # $1 = base name with tag, $2 = extension
+    [[ -n ${pos[0]:-} || -w $outdir ]] || outdir=$(xdg-user-dir VIDEOS 2>/dev/null || echo "$HOME/Videos")
+    mkdir -p "$outdir" 2>/dev/null || true
+    [[ -d $outdir && -w $outdir ]] || die "cannot save in $outdir (no write permission). Choose another folder."
+    out="${outdir%/}/$1.$2"
+    if [[ -e $out && -n $keep ]]; then
+        local i=2; while [[ -e ${out%."$2"}_$i.$2 ]]; do i=$((i + 1)); done
+        out=${out%."$2"}_$i.$2
+    fi
+    [[ ! -e $out || -n $over ]] || die "already exists: $out (overwrite: -y, keep both: -n)"
+}
+
+fps=$(ffprobe -v error -select_streams v:0 -show_entries stream=r_frame_rate -of default=nw=1:nk=1 "$in")
+[[ $fps =~ ^[0-9]+/[1-9][0-9]*$ ]] || die "no video stream: $in"
+tofr() { awk -v t="$1" -v r="$fps" 'BEGIN{n=split(t,p,":"); s=0; for(i=1;i<=n;i++) s=s*60+p[i];
+         split(r,x,"/"); printf "%d", s*x[1]/x[2] + 0.5}'; }
+frsec() { awk -v n="$1" -v r="$fps" 'BEGIN{split(r,x,"/"); printf "%.6f", n*x[2]/x[1]}'; }
+
+base=$(basename "${in%.*}") tag=""
+
+# --frame: one WebP image of the frame shown at that time (the frame whose display interval contains it);
+# quality 95: about a sixth of a PNG, no visible difference (the video itself is lossy)
+if [[ -n $shot ]]; then
+    (( ${#times[@]} == 0 )) && [[ -z $frames && -z $loop ]] || die "--frame takes no range or loop"
+    i=$(awk -v t="$shot" -v r="$fps" 'BEGIN{split(r,x,"/"); printf "%d", t*x[1]/x[2] + 0.001}')
+    vf=() tag="_frame_$(printf '%.2f' "$shot")s"
+    if [[ -n $res ]]; then
+        h=$(ffprobe -v error -select_streams v:0 -show_entries stream=height -of default=nw=1:nk=1 "$in")
+        res=$((res / 2 * 2))
+        (( res < h )) && { vf=(-vf "scale=-2:$res:flags=lanczos"); tag+="_${res}p"; }
+    fi
+    outpath "$base$tag" webp
+    part=${out%.webp}.part.webp
+    trap 'rm -f "$part"' EXIT
+    # seeking half a frame early: the first frame decoded from there is frame i
+    ffmpeg -hide_banner -loglevel error -y -ss "$(awk -v n="$i" -v r="$fps" 'BEGIN{split(r,x,"/"); s=(n-0.5)*x[2]/x[1]; printf "%.6f", s<0?0:s}')" \
+        -i "$in" -frames:v 1 "${vf[@]}" -c:v libwebp -quality 95 -preset picture -compression_level 6 -update 1 "$part"
+    [[ -s $part ]] || die "there is no frame at $shot s in $in"
+    mv -f "$part" "$out"
+    echo "Done: $out – $(ffprobe -v error -show_entries stream=width,height -of csv=s=x:p=0 "$out") WebP, $(numfmt --to=iec --suffix=B "$(stat -c %s "$out")")"
+    exit 0
+fi
+
+# range in frames: a = first, n = length
+if [[ -n $frames ]]; then
+    read -r a b <<<"$frames"
+    [[ $a =~ ^[0-9]+$ && $b =~ ^[0-9]+$ ]] || die "-f needs integer frame numbers"
+    tag="_f$a-$b"
+elif (( ${#times[@]} )); then
+    a=$(tofr "${times[0]}") b=$(tofr "${times[1]}")
+    tag="_${times[0]//:/.}-${times[1]//:/.}s"
+else
+    a=0 b=$(ffprobe -v error -select_streams v:0 -count_packets -show_entries stream=nb_read_packets -of default=nw=1:nk=1 "$in")
+fi
+n=$((b - a))
+(( n > 0 )) || die "END must be after START"
+
+# resolution: scale to the height (width even, aspect kept); skipped if not smaller
+scale=""
+if [[ -n $res ]]; then
+    h=$(ffprobe -v error -select_streams v:0 -show_entries stream=height -of default=nw=1:nk=1 "$in")
+    res=$((res / 2 * 2))  # 4:2:0 needs even sizes
+    if (( res < h )); then scale=",scale=-2:$res:flags=lanczos"; tag+="_${res}p"
+    else echo "algdm-cut: the video is ${h}p, -r $res would not make it smaller – kept" >&2; fi
+fi
+
+# loop: f frames of overlap; the tail crossfades into the head, placed after the middle part
+filter="[0:v]trim=end_frame=$n,setpts=PTS-STARTPTS$scale"
+if [[ -n $loop ]]; then
+    f=$(tofr "$loop")
+    (( f >= 1 && 2 * f < n )) || die "the overlap ($f frames) is too long for the ${n}-frame range"
+    filter+=",split=3[a][b][c];
+[a]trim=start_frame=$f:end_frame=$((n - f)),setpts=PTS-STARTPTS[mid];
+[b]trim=start_frame=$((n - f)),setpts=PTS-STARTPTS[tail];
+[c]trim=end_frame=$f,setpts=PTS-STARTPTS[head];
+[tail][head]xfade=transition=fade:duration=$(frsec "$f"):offset=0[x];
+[mid][x]concat=n=2:v=1:a=0[v]"
+    tag+="_loop"
+    outn=$((n - f))
+else
+    filter+="[v]"
+    outn=$n
+fi
+[[ -n $rate && -z $qset ]] || tag+="_q$q"  # the quality is part of the name: another quality is another file
+[[ -n $tag ]] || tag="_cut"
+
+crf=$(( (5600 - 46 * q + 50) / 100 ))
+# bit depth follows the source (10/12-bit → 10-bit profile 2, otherwise 8-bit profile 0); always 4:2:0 for hardware decoding
+pixin=$(ffprobe -v error -select_streams v:0 -show_entries stream=pix_fmt -of default=nw=1:nk=1 "$in")
+if [[ $pixin =~ (p10|p12) ]]; then pix=(-pix_fmt yuv420p10le -profile:v 2); else pix=(-pix_fmt yuv420p -profile:v 0); fi
+enc=(-c:v libvpx-vp9 "${pix[@]}" -deadline good -cpu-used "$preset" -row-mt 1 -tile-columns 2 -auto-alt-ref 1 -lag-in-frames 25)
+if [[ -n $rate && -z $qset ]]; then enc+=(-b:v "$rate"); desc="average bitrate $rate"
+elif [[ -n $rate ]]; then enc+=(-crf "$crf" -b:v "$rate"); desc="quality $q (CRF $crf), at most $rate"
+else enc+=(-crf "$crf" -b:v 0); desc="quality $q (CRF $crf)"; fi
+
+outpath "$base$tag" webm
+
+# encode into a part file; only a finished video gets the real name (cancel / error: nothing left behind)
+part=$out.part
+trap 'rm -f "$part"' EXIT
+trap 'exit 143' TERM INT
+echo "algdm-cut: encoding $outn frames to $out" >&2
+seek=()
+(( a > 0 )) && seek=(-ss "$(frsec "$a")")
+prog=(); [[ -n ${ALGDM_CUT_PROGRESS:-} ]] && prog=(-progress "$ALGDM_CUT_PROGRESS" -stats_period 1)
+ffmpeg -hide_banner -y "${prog[@]}" "${seek[@]}" -t "$(frsec $((n + 2)))" -i "$in" -an \
+    -filter_complex "$filter" -map '[v]' "${enc[@]}" -f webm "$part"
+mv -f "$part" "$out"
+
+size=$(stat -c %s "$out")
+br=$(ffprobe -v error -show_entries format=bit_rate -of default=nw=1:nk=1 "$out")
+awk -v o="$out" -v s="$size" -v r="$br" -v d="$desc" -v n="$outn" -v fps="$fps" \
+    'BEGIN{printf "Done: %s – %d frames (%s fps), %.1f MB, %.1f Mbit/s (%s)\n", o, n, fps, s/1048576, r/1e6, d}'

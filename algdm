@@ -1,0 +1,1876 @@
+#!/bin/bash
+# algdm – Animated Login for GDM: animated login and lock screen (designer layout, video or image background)
+# GNOME Shell extension: gdm session mode (login) + the lock screen of the user session
+# (for the latter, in your own session: gnome-extensions enable algdm@azk).
+#
+#   install: sudo ./install.sh in the downloaded source folder (also to update)
+#            --add-launcher: also the “Login Screen Designer” app grid icon (default: none; algdm design always works)
+#            --preset <name>: apply a built-in design right away (no designer needed)
+#   algdm uninstall          remove
+#   algdm launcher on|off    add / remove the “Login Screen Designer” app grid icon
+#   algdm preset [<name>]    apply a built-in design (login + lock screen); without a name: the list
+#   algdm apply <file.json>  apply a design from the designer in one step (theme, fonts, backgrounds, layout)
+#   algdm url 'algdm://apply?c=…'   the designer's "Apply to system…" link (asks for your password via polkit)
+#   algdm url 'algdm://cut?c=…'     the designer's "Make video" link: runs algdm-cut as you, notifies when done
+#   algdm url 'algdm://frame?c=…'   the Loop Video Editor's "Save frame" link: one WebP of the frame shown
+#   algdm url 'algdm://pick-dir?…'  the Loop Video Editor's "Choose a folder…": the system folder dialog
+#   algdm url 'algdm://power?…'     the designer's on/off switch (algdm on|off, asks for your password)
+#   algdm url 'algdm://backup?…'    a deleted design: kept as a .json.old file in ~/.local/share/algdm/deleted-designs
+#   algdm url 'algdm://export?…'    the designer's Export: the design with its videos/images as <name>.algdm.zip in Downloads
+#   algdm url 'algdm://import?…'    the designer's Import of an .algdm.zip: its videos/images go to Videos/Pictures/algdm
+#   algdm theme river           layout (for now every design uses River's)
+#   algdm video [--lock] <file>|default   background video (copied so that gdm can read it)
+#   algdm image [--lock] <file>   static background image instead of the video (back: video default/<file>)
+#   algdm eco [--lock] <image>|off   eco mode: on battery this still image replaces the background video
+#                            --lock: for the lock screen (default: the login screen)
+#   algdm font "<Family>"    make a font system-wide: copy a user font, otherwise download it from Google Fonts
+#   algdm layout <json>|<file>|reset   layout from the editor (preview/index.html → copy JSON)
+#   algdm hdr-peak <nits>    HDR video peak brightness on an HDR monitor (400–10000, default: 400)
+#   algdm off|on             switch the design off (GNOME's own login and lock screen) / back on; kept as is
+#   algdm status             current settings
+#   algdm diag               troubleshooting (greeter log, dconf)
+#   algdm preview [--lock] [theme] [png]   headless preview screenshot (no root needed; --lock: lock screen)
+#   algdm design             open the Login Screen Designer in the browser (refreshes the font list)
+#   algdm-cut <video> …      trim a video / make a seamless loop for the background (algdm-cut -h)
+#
+# Changes show up on the next login screen (log out / reboot) and the next time the screen locks.
+
+set -euo pipefail
+
+UUID=algdm@azk
+SRC_DIR=$(dirname "$(realpath "$0")")
+# an instance installed in /usr/local/bin reaches the source via the $SHARE/src link
+[[ -d $SRC_DIR/extension ]] || SRC_DIR=$(realpath /usr/local/share/algdm/src 2>/dev/null || echo "$SRC_DIR")
+EXT_SRC=$SRC_DIR/extension/$UUID
+EXT_DST=/usr/local/share/gnome-shell/extensions/$UUID
+SHARE=/usr/local/share/algdm
+VIDEOS=$SHARE/videos
+IMAGES=$SHARE/images
+DEFAULT_VIDEO=$VIDEOS/river.webm
+# assets shipped with the repo (assets/CREDITS.md); the built-in designs use these videos
+VIDEO_SRC=$SRC_DIR/assets/videos
+IMAGE_SRC=$SRC_DIR/assets/images  # the built-in designs' eco-mode stills
+DEFAULT_SRC=$VIDEO_SRC/river.webm
+FONT_DST=/usr/local/share/fonts/algdm
+CONF_DIR=/etc/algdm
+CONF=${ALGDM_CONF:-$CONF_DIR/config.json}  # ALGDM_CONF: tests only
+LAUNCHER_PREF=$CONF_DIR/launcher  # yes|no: app grid icon (install --add-launcher / algdm launcher on|off)
+DCONF_FILE=/etc/dconf/db/gdm.d/90-algdm
+# Unhinted algdm fonts (no TT instructions, e.g. most Google Fonts): "full" hinting runs the
+# FreeType autohinter on them, distorting thin curved shapes (Ovo). gsettings hinting overrides
+# hintstyle but not hinting=false, so this rule disables hinting for these fonts.
+FC_RULE=/etc/fonts/conf.d/90-algdm-unhinted.conf
+DCONF_LOCK=/etc/dconf/db/gdm.d/locks/90-algdm
+# GDM 49+: dynamic greeter user, its home (XDG_CONFIG_HOME) is here
+GREETER_CONFIG=/var/lib/gdm/seat0/config
+BIN=/usr/local/bin/algdm
+CUT_BIN=/usr/local/bin/algdm-cut
+APPS=/usr/local/share/applications
+DESKTOP_APP=$APPS/algdm-designer.desktop
+DESKTOP_URL=$APPS/algdm-url.desktop
+POLKIT_POLICY=/usr/share/polkit-1/actions/io.github.algdm.policy
+APP_ICON=/usr/local/share/icons/hicolor/scalable/apps/algdm.svg  # assets/icons/algdm-icon.svg
+THEMES=(river)  # layouts; old configs' 'sea' is read as 'river' (old_theme)
+
+# under pkexec (designer "Apply") the calling user is in PKEXEC_UID
+if [[ $EUID -eq 0 && -z ${SUDO_USER:-} && -n ${PKEXEC_UID:-} ]]; then
+    SUDO_USER=$(id -nu "$PKEXEC_UID" 2>/dev/null || true)
+fi
+
+die() { echo "algdm: $*" >&2; exit 1; }
+
+need_root() {
+    [[ $EUID -eq 0 ]] || exec sudo "$(realpath "$0")" "$@"
+}
+
+conf_get() {
+    python3 -I -c 'import json,sys
+try: print(json.load(open(sys.argv[1])).get(sys.argv[2], ""))
+except Exception: print("")' "$CONF" "$1"
+}
+
+conf_set() {
+    python3 -I - "$CONF" "$1" "$2" <<'EOF' || die "cannot write $CONF"
+import json, sys
+path, key, value = sys.argv[1:]
+try:
+    data = json.load(open(path))
+except Exception:
+    data = {}
+d = data
+*parents, last = key.split('.')
+for k in parents:
+    d = d.setdefault(k, {})
+d[last] = value
+with open(path + '.tmp', 'w') as f:
+    json.dump(data, f, indent=2, ensure_ascii=False)
+    f.write('\n')
+import os
+os.replace(path + '.tmp', path)
+EOF
+    chmod 644 "$CONF"
+}
+
+valid_theme() {
+    local t
+    for t in "${THEMES[@]}"; do [[ $1 == "$t" ]] && return 0; done
+    return 1
+}
+# configs written before layouts were tied to designs ('sea' is River's layout now; 'campfire' was retired)
+old_theme() { case $1 in sea|campfire) echo river ;; *) echo "$1" ;; esac; }
+
+# Install progress: one line per step
+step() { echo "• $*"; }
+# technical details: only with ALGDM_VERBOSE=1
+detail() { [[ -z ${ALGDM_VERBOSE:-} ]] || echo "  $*"; }
+
+# Internal step of install.sh (and development: sudo ./algdm install in the working tree → symlinked source).
+# The installed copy only has a snapshot of the source, so reinstalling from it would silently change nothing.
+cmd_install() {
+    if [[ $(realpath "$0") == "$BIN" && ! -L $SHARE/src ]]; then
+        die "algdm install is not a standalone command – to install or update, run in the downloaded source folder: sudo ./install.sh"
+    fi
+    need_root install "$@"
+    # run from an installed (possibly stale) copy: let the source tree's version install
+    if [[ -f $SRC_DIR/algdm && $(realpath "$0") != "$(realpath "$SRC_DIR/algdm")" ]] &&
+        ! cmp -s "$0" "$SRC_DIR/algdm"; then
+        exec "$SRC_DIR/algdm" install "$@"
+    fi
+    local launcher= preset=
+    INSTALLING=1
+    while (( $# )); do
+        case $1 in
+            --add-launcher) launcher=yes ;;
+            --preset) [[ -n ${2:-} ]] || die "usage: algdm install [--add-launcher] [--preset <name>]"; preset=$2; shift ;;
+            *) die "usage: algdm install [--add-launcher] [--preset <name>]" ;;
+        esac
+        shift
+    done
+    # an unknown preset name stops before anything is installed
+    [[ -z $preset ]] || preset_row "$preset" >/dev/null
+    echo "Installing Animated Login for GDM…"
+    [[ -d $EXT_SRC ]] || die "the download is incomplete ($EXT_SRC is missing) – download it again"
+    local c missing=()
+    for c in mpv python3 gnome-shell dconf file; do command -v "$c" >/dev/null || missing+=("$c"); done
+    (( ${#missing[@]} == 0 )) || die "these programs are needed first: ${missing[*]} – install them with your package manager (e.g. sudo dnf install ${missing[*]})"
+    local shellv
+    shellv=$(gnome-shell --version 2>/dev/null | grep -oE '[0-9]+' | head -1)
+    grep -q "\"$shellv\"" "$EXT_SRC/metadata.json" ||
+        echo "Warning: this version has not been tested with GNOME $shellv – the login screen may stay the default one." >&2
+
+    install -d -m 755 "$(dirname "$EXT_DST")" "$SHARE" "$VIDEOS" "$IMAGES" "$FONT_DST" "$CONF_DIR"
+    rm -rf "$EXT_DST"
+    cp -r "$EXT_SRC" "$EXT_DST"
+    chmod -R a+rX "$EXT_DST"
+    detail "extension → $EXT_DST"
+
+    # the default font is the system's Adwaita Sans; the Outfit font of versions ≤ 1.0 goes
+    # (only when there: any font dir change reloads fontconfig in the whole session, freezing GNOME for seconds)
+    if [[ -f $FONT_DST/Outfit-Black.ttf ]]; then
+        font_notice
+        rm -f "$FONT_DST/Outfit-Black.ttf"
+        fc-cache "$FONT_DST" >/dev/null 2>&1 || true
+        detail "old default font (Outfit) removed"
+    fi
+
+    local rule
+    rule=$(cat <<'XMLEOF'
+<?xml version="1.0"?>
+<!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
+<!-- algdm: disable hinting for its own unhinted fonts (see algdm FC_RULE) -->
+<fontconfig>
+  <match target="font">
+    <test name="file" compare="contains"><string>/fonts/algdm/</string></test>
+    <test name="fonthashint"><bool>false</bool></test>
+    <edit name="hinting" mode="assign"><bool>false</bool></edit>
+  </match>
+</fontconfig>
+XMLEOF
+)
+    if [[ $(cat "$FC_RULE" 2>/dev/null) != "$rule" ]]; then
+        font_notice
+        printf '%s\n' "$rule" > "$FC_RULE" && chmod 644 "$FC_RULE"
+        detail "fontconfig rule → $FC_RULE"
+    fi
+    local v nv=0
+    for v in "$VIDEO_SRC"/*; do
+        [[ -f $v ]] || continue
+        cmp -s "$v" "$VIDEOS/${v##*/}" && continue
+        install -m 644 "$v" "$VIDEOS/" && ((++nv))
+    done
+    (( nv )) && detail "built-in videos copied ($nv)"
+    nv=0
+    for v in "$IMAGE_SRC"/*; do
+        [[ -f $v ]] || continue
+        cmp -s "$v" "$IMAGES/${v##*/}" && continue
+        install -m 644 "$v" "$IMAGES/" && ((++nv))
+    done
+    (( nv )) && detail "built-in eco images copied ($nv)"
+    # the built-in videos used to be AV1 .mkv (software-decoded on most machines), now VP9 .webm:
+    # point the config to the new files, then drop the old copies
+    local old=() o
+    for o in river campfire waterfall; do
+        [[ -f $VIDEOS/$o.mkv && -f $VIDEOS/$o.webm ]] && old+=("$o")
+    done
+    if (( ${#old[@]} )); then
+        if [[ -f $CONF ]]; then
+            python3 -I - "$CONF" "$VIDEOS" "${old[@]}" <<'EOF' || die "cannot write $CONF"
+import json, os, sys
+path, vdir, *names = sys.argv[1:]
+data = json.load(open(path))
+olds = {f'{vdir}/{n}.mkv': f'{vdir}/{n}.webm' for n in names}
+changed = False
+for d in (data, data.get('lock') if isinstance(data.get('lock'), dict) else {}):
+    if d.get('video') in olds:
+        d['video'] = olds[d['video']]; changed = True
+if changed:
+    with open(path + '.tmp', 'w') as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+        f.write('\n')
+    os.replace(path + '.tmp', path)
+EOF
+            chmod 644 "$CONF"
+        fi
+        for o in "${old[@]}"; do rm -f "$VIDEOS/$o.mkv"; done
+        detail "old AV1 built-in videos replaced by VP9 WebM (${old[*]})"
+    fi
+    [[ -f $DEFAULT_VIDEO ]] ||
+        echo "Warning: the download is incomplete (built-in videos missing) – download it again." >&2
+    # no config is written here: until a design is applied in the designer, GNOME's own
+    # login and lock screens stay (the extension does nothing without /etc/algdm/config.json)
+
+    install -d -m 755 "$(dirname "$DCONF_FILE")"
+    cat > "$DCONF_FILE" <<EOF
+[org/gnome/shell]
+enabled-extensions=['$UUID']
+disable-user-extensions=false
+EOF
+    # The greeter's own user-db (migrated from old GDM) would override it: lock the keys
+    install -d -m 755 "$(dirname "$DCONF_LOCK")"
+    printf '/org/gnome/shell/enabled-extensions\n/org/gnome/shell/disable-user-extensions\n' > "$DCONF_LOCK"
+    compile_gdm_db
+
+    # Pass monitor config (resolution, scaling) to the greeter
+    step "Gathering system info"
+    local user=${SUDO_USER:-} home=""
+    [[ -n $user ]] && home=$(getent passwd "$user" | cut -d: -f6)
+    local mon; mon=$(mktemp)
+    # read with the user's permissions (no symlink to root files), must be a monitors.xml
+    if [[ -n $home ]] && runuser -u "$user" -- cat -- "$home/.config/monitors.xml" >"$mon" 2>/dev/null &&
+        grep -q '<monitors' "$mon"; then
+        local dir owner
+        for dir in "$GREETER_CONFIG" /var/lib/gdm/.config; do
+            [[ -d $dir ]] || continue
+            owner=$(stat -c %u:%g "$dir")
+            install -o "${owner%%:*}" -g "${owner##*:}" -m 644 "$mon" "$dir/monitors.xml"
+        done
+        detail "monitors.xml copied for the greeter"
+    fi
+    rm -f "$mon"
+
+    install -d -m 755 "$(dirname "$BIN")"
+    [[ $(realpath "$0") == "$BIN" ]] || install -m 755 "$(realpath "$0")" "$BIN"
+    detail "command → $BIN"
+    if [[ -f $SRC_DIR/algdm-cut ]] && ! cmp -s "$SRC_DIR/algdm-cut" "$CUT_BIN"; then
+        install -m 755 "$SRC_DIR/algdm-cut" "$CUT_BIN"
+        detail "video tool → $CUT_BIN"
+    fi
+    # Source (designer, assets) for /usr/local/bin/algdm. install.sh: root-owned copy so the clone
+    # can be deleted; direct `algdm install` (development): symlink to the working tree.
+    if [[ $SRC_DIR != "$(realpath -m "$SHARE/src")" ]]; then
+        rm -rf "$SHARE/src"
+        if [[ -n ${ALGDM_COPY_SRC:-} ]]; then
+            install -d -m 755 "$SHARE/src" "$SHARE/src/preview"
+            cp -r "$SRC_DIR/extension" "$SRC_DIR/assets" "$SHARE/src/"
+            install -m 644 "$SRC_DIR/preview/index.html" "$SHARE/src/preview/"
+            install -m 755 "$SRC_DIR/algdm" "$SRC_DIR/algdm-cut" "$SHARE/src/"
+            [[ -f $SRC_DIR/LICENSE ]] && install -m 644 "$SRC_DIR/LICENSE" "$SHARE/src/"
+            chmod -R a+rX "$SHARE/src"
+            detail "source → $SHARE/src"
+        else
+            ln -sfn "$SRC_DIR" "$SHARE/src"
+        fi
+    fi
+    install_integration
+    install_launcher "$launcher"
+    enable_for_user
+    [[ -z $preset ]] || cmd_preset "$preset"
+    systemctl is-enabled gdm >/dev/null 2>&1 ||
+        echo "Warning: GDM is not your login manager, so the login screen won't change (switch: sudo systemctl enable --force gdm)." >&2
+}
+
+# lock screen: the extension also has to be on in the user's own session (it stays idle until a
+# design is applied); quietly skipped without a running session – Apply tries again
+enable_for_user() {
+    local user=${SUDO_USER:-} uid bus
+    [[ -n $user && $user != root ]] || return 0
+    uid=$(id -u "$user" 2>/dev/null) || return 0
+    bus=/run/user/$uid/bus
+    [[ -S $bus ]] || return 0
+    runuser -u "$user" -- env DBUS_SESSION_BUS_ADDRESS="unix:path=$bus" python3 -I - "$UUID" <<'PYEOF' || true
+import ast, subprocess, sys
+key = ('org.gnome.shell', 'enabled-extensions')
+cur = subprocess.run(['gsettings', 'get', *key], capture_output=True, text=True).stdout.strip()
+lst = ast.literal_eval(cur.removeprefix('@as ')) if cur else []
+if sys.argv[1] not in lst:
+    subprocess.run(['gsettings', 'set', *key, str(lst + [sys.argv[1]])], check=True)
+PYEOF
+}
+
+# Only the greeter db, only on change. `dconf update` rewrites EVERY system db (local, site,
+# distro), which the running session sees as "all keys changed": shell and every app reload
+# their settings -> minutes-long freeze.
+compile_gdm_db() {
+    local db=/etc/dconf/db/gdm tmp
+    [[ -d $db.d ]] || return 0
+    tmp=$(mktemp)
+    dconf compile "$tmp" "$db.d"
+    if cmp -s "$tmp" "$db"; then
+        rm -f "$tmp"
+        detail "dconf (gdm) unchanged"
+    else
+        install -m 644 "$tmp" "$db"; rm -f "$tmp"
+        detail "dconf (gdm) updated"
+    fi
+}
+
+# stdin -> $1 (mode $2), only on change, atomic rename: app-menu monitors (libgnome-menu) in the
+# running shell crash on a truncated .desktop file and reload on every rewrite. Returns 1 if unchanged.
+put_file() {
+    local dst=$1 mode=$2 tmp
+    tmp=$(mktemp "$(dirname "$dst")/.algdm.XXXXXX")
+    cat >"$tmp"
+    if cmp -s "$tmp" "$dst"; then rm -f "$tmp"; return 1; fi
+    chmod "$mode" "$tmp" && mv -f "$tmp" "$dst"
+}
+
+# Desktop integration: "Login Screen Designer" launcher, algdm:// handler, polkit action for "Apply"
+install_integration() {
+    install -d -m 755 "$APPS" "$(dirname "$POLKIT_POLICY")" "$(dirname "$APP_ICON")"
+    cmp -s "$SRC_DIR/assets/icons/algdm-icon.svg" "$APP_ICON" || install -m 644 "$SRC_DIR/assets/icons/algdm-icon.svg" "$APP_ICON"
+    local changed=0
+    put_file "$DESKTOP_URL" 644 <<EOF && changed=1
+[Desktop Entry]
+Type=Application
+Name=Login Screen Designer (apply link)
+Exec=$BIN url %u
+Icon=algdm
+Terminal=false
+NoDisplay=true
+MimeType=x-scheme-handler/algdm;
+EOF
+    if (( changed )) && command -v update-desktop-database >/dev/null; then
+        update-desktop-database "$APPS" 2>/dev/null || true
+    fi
+    put_file "$POLKIT_POLICY" 644 <<EOF || true
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <action id="io.github.algdm.apply">
+    <description>Apply a login screen design</description>
+    <message>Authentication is required to change the login and lock screen. Only continue if you just clicked “Apply to system” or the on/off switch in Login Screen Designer.</message>
+    <icon_name>algdm</icon_name>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">$BIN</annotate>
+    <annotate key="org.freedesktop.policykit.exec.allow_gui">true</annotate>
+  </action>
+</policyconfig>
+EOF
+    detail "link handler and polkit action installed"
+}
+
+# App grid icon for the designer, only on request. $1: yes|no (install --add-launcher, algdm launcher on|off);
+# otherwise the remembered choice (an update keeps it), else none
+install_launcher() {
+    local want=${1:-}
+    [[ -n $want ]] || want=$(cat "$LAUNCHER_PREF" 2>/dev/null || true)
+    [[ $want == yes ]] || want=no
+    install -d -m 755 "$CONF_DIR"
+    echo "$want" > "$LAUNCHER_PREF" && chmod 644 "$LAUNCHER_PREF"
+    if [[ $want == yes ]]; then
+        install -d -m 755 "$APPS"
+        put_file "$DESKTOP_APP" 644 <<EOF || return 0
+[Desktop Entry]
+Type=Application
+Name=Login Screen Designer
+Comment=Design the animated login and lock screen (algdm)
+Exec=$BIN design
+Icon=algdm
+Terminal=false
+Categories=Settings;DesktopSettings;GNOME;
+Keywords=login;lock;gdm;greeter;screen;background;video;
+EOF
+        [[ -n ${INSTALLING:-} ]] || step "app grid icon added (remove: algdm launcher off)"
+    else
+        if [[ -f $DESKTOP_APP ]]; then
+            rm -f "$DESKTOP_APP"
+            [[ -n ${INSTALLING:-} ]] || step "app grid icon removed"
+        fi
+        [[ -n ${INSTALLING:-} ]] || step "designer: algdm design (app grid icon: algdm launcher on)"
+    fi
+}
+
+# Built-in designs: read from the designer's own list (BUILTIN_DEFS in preview/index.html, strict JSON), so
+# the designer and the command line always offer the same ones.
+# One per line: id<TAB>name<TAB>layout<TAB>video<TAB>eco image<TAB>config JSON (as the designer's Apply writes it)
+builtin_presets() {
+    python3 -I - "$SRC_DIR/preview/index.html" <<'PYEOF'
+import json, re, sys
+try:
+    src = open(sys.argv[1], encoding='utf-8').read()
+except OSError:
+    sys.exit(0)
+try:
+    defs = json.loads(re.search(r'^const BUILTIN_DEFS = (\[.*?^\]);', src, re.S | re.M).group(1))
+except (AttributeError, ValueError):
+    sys.exit(0)
+def merge(a, b):
+    o = dict(a)
+    for k, v in b.items():
+        o[k] = merge(a[k], v) if isinstance(v, dict) and isinstance(a.get(k), dict) else v
+    return o
+for d in defs:
+    t, lo, lk = d['base'], d['login'], d['lock']
+    # login: what differs from the layout's defaults; lock: login + what differs from it
+    conf = {'layout': {t: lo['layout']}, 'style': {t: lo['style']},
+            'lock': {'layout': {t: {**lo['layout'], **lk['layout']}}, 'style': {t: merge(lo['style'], lk['style'])}}}
+    print('\t'.join([d['id'], d['name'], t, d['video'], d['eco'], json.dumps(conf, ensure_ascii=False)]))
+PYEOF
+}
+# the row of a built-in design (by id or name, any case); unknown: the list, then stop
+preset_row() {
+    local want=${1,,} rows row id name
+    mapfile -t rows < <(builtin_presets)
+    (( ${#rows[@]} )) || die "built-in designs not found ($SRC_DIR/preview/index.html)"
+    for row in "${rows[@]}"; do
+        IFS=$'\t' read -r id name _ <<<"$row"
+        [[ $want == "${id,,}" || $want == "${name,,}" ]] && { echo "$row"; return; }
+    done
+    die "unknown design: $1 – built-in: $(printf '%s\n' "${rows[@]}" | cut -f1 | paste -sd ' ')"
+}
+
+# Built-in design as the designer applies it: its settings and fonts, its video and eco image on both
+# screens; switches algdm back on
+cmd_preset() {
+    local row id name base video eco conf fam
+    if [[ -z ${1:-} ]]; then
+        echo "Built-in designs (sudo algdm preset <name>):"
+        while IFS=$'\t' read -r id name _; do printf '  %-14s %s\n' "$id" "$name"; done < <(builtin_presets)
+        return
+    fi
+    row=$(preset_row "$1") || exit 1
+    IFS=$'\t' read -r id name base video eco conf <<<"$row"
+    need_root preset "$id"
+    [[ -d $EXT_DST ]] || die "not installed yet – run in the downloaded source folder: sudo ./install.sh"
+    [[ -f $VIDEOS/$video && -f $IMAGES/$eco ]] ||
+        die "the design's video or image is missing ($VIDEOS/$video, $IMAGES/$eco) – run sudo ./install.sh again"
+    # its fonts: system fonts stay, others are downloaded from Google Fonts
+    while IFS= read -r fam; do
+        [[ -z $fam ]] || cmd_font "$fam" >/dev/null || die "font failed: $fam"
+    done < <(python3 -I -c 'import json, sys
+c = json.loads(sys.argv[1])
+print("\n".join(sorted({f for s in (c["style"], c["lock"]["style"]) for v in s.values() for f in v.get("fonts", {}).values() if f})))' "$conf")
+    [[ -f $CONF ]] || { install -d -m 755 "$(dirname "$CONF")"; echo '{}' > "$CONF"; chmod 644 "$CONF"; }
+    ( cmd_theme "$base" && cmd_layout "$conf" && cmd_video "$VIDEOS/$video" && cmd_video --lock "$VIDEOS/$video" &&
+      cmd_eco "$IMAGES/$eco" && cmd_eco --lock "$IMAGES/$eco" ) >/dev/null || die "the design could not be applied"
+    set_disabled on
+    enable_for_user
+    echo "Design: $name (login and lock screen). Log out and back in to see it."
+}
+
+cmd_launcher() {
+    case ${1:-} in
+        on) need_root launcher on; install_launcher yes ;;
+        off) need_root launcher off; install_launcher no ;;
+        *) die "usage: algdm launcher on|off" ;;
+    esac
+}
+
+cmd_uninstall() {
+    need_root uninstall "$@"
+    rm -rf "$EXT_DST" "$FONT_DST" "$FC_RULE" "$DCONF_FILE" "$DCONF_LOCK" "$BIN" "$CUT_BIN" "$DESKTOP_APP" "$DESKTOP_URL" "$POLKIT_POLICY" "$APP_ICON" "$SHARE/src"
+    command -v update-desktop-database >/dev/null && update-desktop-database "$APPS" 2>/dev/null || true
+    compile_gdm_db
+    fc-cache -f >/dev/null 2>&1 || true
+    echo "Removed. The config ($CONF) and the videos ($VIDEOS) were kept; to delete them: rm -r $CONF_DIR $SHARE"
+    echo "Lock screen: gnome-extensions disable $UUID (in your session)"
+}
+
+cmd_theme() {
+    local t=${1:-}
+    valid_theme "$t" || die "theme: ${THEMES[*]}"
+    need_root theme "$t"
+    [[ -d $EXT_DST ]] || die "not installed yet – run in the downloaded source folder: sudo ./install.sh"
+    conf_set theme "$t"
+    echo "Theme: $t"
+}
+
+# Resolve a file: a path, or a bare name searched in the calling user's home
+# (the browser designer only knows the file name)
+find_media() {
+    local f=$1 user home
+    if [[ -e $f || $f == */* ]]; then
+        realpath -e "$f" || die "no such file: $f"
+        return
+    fi
+    user=${SUDO_USER:-}
+    home=$( [[ -n $user ]] && getent passwd "$user" | cut -d: -f6 || echo "$HOME")
+    local hits=()
+    mapfile -t hits < <(find "$home" -maxdepth 6 -type f -name "$f" -not -path '*/.*' 2>/dev/null)
+    if [[ ${#hits[@]} -eq 0 ]]; then
+        local d
+        for d in "$VIDEOS" "$IMAGES"; do
+            [[ -f $d/$f ]] && { echo "$d/$f"; return; }
+        done
+    fi
+    case ${#hits[@]} in
+        0) die "not found under $home: $f" ;;
+        1) echo "${hits[0]}" ;;
+        *) printf '%s\n' "${hits[@]}" >&2; die "several files have this name, give the full path" ;;
+    esac
+}
+
+# --lock: configure the lock screen (config.json "lock" branch)
+screen_args() {
+    P=""; SCR=login; LOCKARG=()
+    if [[ ${1:-} == --lock ]]; then P=lock.; SCR=lock; LOCKARG=(--lock); fi
+}
+
+cmd_video() {
+    screen_args "$@"; [[ -n $P ]] && shift
+    local f=${1:-}
+    [[ -n $f ]] || die "usage: algdm video [--lock] <file>|default"
+    if [[ $f == default ]]; then
+        need_root video "${LOCKARG[@]}" default
+        conf_set "${P}video" "$DEFAULT_VIDEO"
+        conf_set "${P}background" video
+        echo "Video ($SCR): $DEFAULT_VIDEO"
+        return
+    fi
+    f=$(find_media "$f") || exit 1
+    # image files become a still background
+    if file -b --mime-type "$f" | grep -q '^image/'; then
+        cmd_image "${LOCKARG[@]}" "$f"
+        return
+    fi
+    file -b --mime-type "$f" | grep -q '^video/' || die "not a video file: $f"
+    need_root video "${LOCKARG[@]}" "$f"
+    [[ -d $EXT_DST ]] || die "not installed yet – run in the downloaded source folder: sudo ./install.sh"
+    install -d -m 755 "$VIDEOS"
+    local dst=$VIDEOS/$(basename "$f")
+    [[ $f == "$dst" ]] || install -m 644 "$f" "$dst"
+    conf_set "${P}video" "$dst"
+    conf_set "${P}background" video
+    echo "Video ($SCR): $dst"
+}
+
+cmd_image() {
+    screen_args "$@"; [[ -n $P ]] && shift
+    local f=${1:-}
+    [[ -n $f ]] || die "usage: algdm image [--lock] <file>"
+    f=$(find_media "$f") || exit 1
+    file -b --mime-type "$f" | grep -qE '^image/(png|jpeg|webp|gif|bmp|tiff|svg\+xml)$' || die "unsupported image file (png, jpg, webp, gif, bmp, tiff, svg): $f"
+    need_root image "${LOCKARG[@]}" "$f"
+    [[ -d $EXT_DST ]] || die "not installed yet – run in the downloaded source folder: sudo ./install.sh"
+    install -d -m 755 "$IMAGES"
+    local dst=$IMAGES/$(basename "$f")
+    [[ $f == "$dst" ]] || install -m 644 "$f" "$dst"
+    conf_set "${P}image" "$dst"
+    conf_set "${P}background" image
+    echo "Background image ($SCR): $dst (instead of the video)"
+}
+
+# eco mode: on battery the video background is replaced by this still image (ecoImage; "" = off)
+cmd_eco() {
+    screen_args "$@"; [[ -n $P ]] && shift
+    local f=${1:-}
+    [[ -n $f ]] || die "usage: algdm eco [--lock] <image>|off"
+    if [[ $f == off ]]; then
+        need_root eco "${LOCKARG[@]}" off
+        conf_set "${P}ecoImage" ""
+        echo "Eco mode ($SCR): off"
+        return
+    fi
+    f=$(find_media "$f") || exit 1
+    file -b --mime-type "$f" | grep -qE '^image/(png|jpeg|webp|gif|bmp|tiff|svg\+xml)$' || die "unsupported image file (png, jpg, webp, gif, bmp, tiff, svg): $f"
+    need_root eco "${LOCKARG[@]}" "$f"
+    [[ -d $EXT_DST ]] || die "not installed yet – run in the downloaded source folder: sudo ./install.sh"
+    install -d -m 755 "$IMAGES"
+    local dst=$IMAGES/$(basename "$f")
+    [[ $f == "$dst" ]] || install -m 644 "$f" "$dst"
+    conf_set "${P}ecoImage" "$dst"
+    echo "Eco mode ($SCR): on battery $dst instead of the video"
+}
+
+cmd_layout() {
+    local arg=${1:-}
+    [[ -n $arg ]] || die "usage: algdm layout '<json>'|<file>|reset"
+    need_root layout "$arg"
+    [[ -d $EXT_DST ]] || die "not installed yet – run in the downloaded source folder: sudo ./install.sh"
+    [[ -f $arg ]] && arg=$(<"$arg")
+    python3 -I - "$CONF" "$arg" <<'PYEOF' || exit 1
+import json, os, subprocess, sys
+path, arg = sys.argv[1:]
+data = json.load(open(path))
+import re
+THEMES = ('river',)
+COLOR_CATS = ('clock', 'date', 'name', 'placeholder', 'actions', 'error', 'password', 'field', 'line', 'lineFocus', 'arrow',
+              'avatarBorder', 'label', 'session', 'a11y', 'kbd', 'qs', 'a11yBg', 'kbdBg', 'qsBg', 'a11yLine', 'kbdLine', 'qsLine', 'widgetBg', 'widgetLine')
+FORM = 'expected form: {"layout": {"river": {...}}, "style": {...}, "lock": {"layout": {...}, "style": {...}}}'
+
+def check(new, style, where):
+    for obj in (new, style):
+        if not isinstance(obj, dict) or not all(t in THEMES and isinstance(v, dict) for t, v in obj.items()):
+            sys.exit(FORM)
+    for t, v in new.items():
+        bad = [k for k, x in v.items() if not isinstance(x, (int, float)) or isinstance(x, bool)]
+        if bad:
+            sys.exit(f'not a number: {where}{t}.{", ".join(bad)}')
+        bad = [k for k, x in v.items() if (k.endswith(('PosX', 'PosY')) or k == 'barW') and not 0 <= x <= 100]
+        if bad:
+            sys.exit(f'out of range (0–100 %): {where}{t}.{", ".join(bad)}')
+        for k, (lo, hi) in {'avatarSize': (24, 512), 'avatarGap': (0, 200), 'avatarBorder': (0, 40), 'avatarRadius': (0, 100),
+                            'entryPadL': (0, 200), 'entryPadR': (0, 200), 'entryBorder': (0, 8), 'widgetBorder': (0, 8), 'widgetRadius': (0, 100), 'qsGap': (8, 64), 'pwOffsetY': (-20, 20), 'a11yScale': (1, 5), 'kbdScale': (1, 5), 'qsScale': (1, 5),
+                            'overlayFalloff': (10, 90), 'dateX': (0, 100), 'dateY': (0, 100), 'placeholderSize': (6, 40),
+                            **{f'{i}{k}': r for i in ('a11y', 'kbd', 'qs') for k, r in (('PadX', (0, 40)), ('PadY', (0, 20)), ('Border', (0, 8)), ('Radius', (0, 100)))}}.items():
+            if k in v and not lo <= v[k] <= hi:
+                sys.exit(f'out of range ({lo}–{hi}): {where}{t}.{k}')
+    for t, v in style.items():
+        t = where + t
+        if 'overlay' in v and not re.fullmatch(r'#[0-9a-fA-F]{6}', str(v['overlay'])):
+            sys.exit(f'invalid color: {t}.overlay')
+        for k, x in v.get('colors', {}).items():
+            if k not in COLOR_CATS or not re.fullmatch(r'#[0-9a-fA-F]{6}', str(x)):
+                sys.exit(f'invalid color: {t}.colors.{k}')
+        for k, x in v.get('opacity', {}).items():
+            if k not in COLOR_CATS or isinstance(x, bool) or not isinstance(x, (int, float)) or not 0 <= x <= 100:
+                sys.exit(f'invalid opacity (0–100): {t}.opacity.{k}')
+        if 'submit' in v and v['submit'] not in ('text', 'arrow', 'chevron', 'enter', 'login', 'circle', 'key', 'unlock'):
+            sys.exit(f'invalid submit button (text|arrow|chevron|enter|login|circle|key|unlock): {t}.submit')
+        if 'submitText' in v and (not isinstance(v['submitText'], str) or not v['submitText'].strip() or len(v['submitText']) > 16):
+            sys.exit(f'invalid submit button text (1–16 characters): {t}.submitText')
+        if 'cursor' in v and v['cursor'] not in ('underscore', 'bar', 'block', 'none'):
+            sys.exit(f'invalid cursor (underscore|bar|block|none): {t}.cursor')
+        for k in ('clockFormat', 'dateFormat'):
+            if k in v and (not isinstance(v[k], str) or not 1 <= len(v[k]) <= 64):
+                sys.exit(f'invalid format (Luxon pattern, 1–64 characters): {t}.{k}')
+        for k in ('dateUpper', 'nameUpper', 'avatar', 'label', 'submitOn', 'notListed', 'a11y', 'kbd', 'qs', 'a11yFree', 'kbdFree', 'qsFree', 'vignette', 'clockOn', 'dateOn', 'barOn', 'topbarOn'):
+            if k in v and not isinstance(v[k], bool):
+                sys.exit(f'invalid value (true/false): {t}.{k}')
+        if 'labelText' in v and (not isinstance(v['labelText'], str) or len(v['labelText']) > 1000):
+            sys.exit(f'invalid label text (0–1000 characters): {t}.labelText')
+        if 'entryAlign' in v and v['entryAlign'] not in ('auto', 'left', 'center', 'right'):
+            sys.exit(f'invalid password text alignment (auto|left|center|right): {t}.entryAlign')
+        if 'avatarPos' in v and v['avatarPos'] not in ('above', 'before', 'after'):
+            sys.exit(f'invalid avatar position (above|before|after): {t}.avatarPos')
+        for k in ('a11yAlign', 'kbdAlign', 'qsAlign'):
+            if k in v and v[k] not in ('left', 'center', 'right'):
+                sys.exit(f'invalid button alignment (left|center|right): {t}.{k}')
+        if 'datePlace' in v and v['datePlace'] not in ('before', 'above', 'below', 'after'):
+            sys.exit(f'invalid date placement (before|above|below|after): {t}.datePlace')
+        if 'userPicker' in v and v['userPicker'] not in ('list', 'avatars'):
+            sys.exit(f'invalid user picker (list|avatars): {t}.userPicker')
+        # per-row alignment: clock, user, actions: left|center|right; widgets: left|right
+        al = v.get('align', {})
+        if not isinstance(al, dict) or not all(
+                (k in ('clock', 'user', 'actions') and x in ('left', 'center', 'right')) or (k == 'widgets' and x in ('left', 'right'))
+                for k, x in al.items()):
+            sys.exit(f'invalid align ({{clock, user, actions: left|center|right, widgets: left|right}}): {t}.align')
+        if 'passwordChar' in v and (len(str(v['passwordChar'])) != 1 or v['passwordChar'] not in '✦✧★☆✱✳✶✸❋∗•·●○◉⬤◆◇♦❖■□▪▫⬣⎔⛤✝✥🌣×✕✖X#−—♥'):
+            sys.exit(f'password character not allowed: {t}.passwordChar')
+        for k, sh in v.get('shadow', {}).items():
+            if k not in ('clock', 'date', 'name', 'placeholder', 'actions', 'error', 'password', 'label', 'avatar', 'session', 'arrow', 'cursor') or not isinstance(sh, dict):
+                sys.exit(f'invalid shadow: {t}.shadow.{k}')
+            for f, x in sh.items():
+                ok = {'on': lambda x: isinstance(x, bool),
+                      'color': lambda x: re.fullmatch(r'#[0-9a-fA-F]{6}', str(x)),
+                      'opacity': lambda x: not isinstance(x, bool) and isinstance(x, (int, float)) and 0 <= x <= 100}.get(
+                    # spread: no longer a setting; still accepted (older configs), ignored
+                    f, lambda x: f in ('x', 'y', 'blur', 'spread') and not isinstance(x, bool) and isinstance(x, (int, float)) and -200 <= x <= 200)
+                if not ok(x):
+                    sys.exit(f'invalid shadow value: {t}.shadow.{k}.{f}')
+        for k, f in v.get('fonts', {}).items():
+            if k not in ('clock', 'date', 'name', 'placeholder', 'actions', 'label', 'error', 'arrow') or not re.fullmatch(r'[\w .+-]{1,64}', str(f)):
+                sys.exit(f'invalid font: {t}.fonts.{k}')
+        for k, w in v.get('weights', {}).items():
+            if k not in ('clock', 'date', 'name', 'placeholder', 'actions', 'label', 'error', 'arrow') or isinstance(w, bool) or not isinstance(w, int) or not (100 <= w <= 900 and w % 100 == 0):
+                sys.exit(f'invalid font weight (100–900, in steps of 100): {t}.weights.{k}')
+
+# the designer exports the full diff -> replace, not merge
+# keep empty values in the lock branch (otherwise they'd inherit from login)
+def put(target, new, style, keep_empty=False):
+    for key, val in (('layout', new), ('style', style)):
+        if val or keep_empty:
+            target[key] = val
+        else:
+            target.pop(key, None)
+
+if arg == 'reset':
+    data.pop('layout', None)
+    data.pop('style', None)
+    if isinstance(data.get('lock'), dict):
+        data['lock'].pop('layout', None)
+        data['lock'].pop('style', None)
+else:
+    try:
+        new = json.loads(arg)
+    except ValueError as e:
+        sys.exit(f'invalid JSON: {e}')
+    if not isinstance(new, dict):
+        sys.exit(FORM)
+    lock = new.get('lock')
+    style = new.get('style', {}) if 'layout' in new else {}
+    layout = new.get('layout', {k: v for k, v in new.items() if k != 'lock'})
+    if 'layout' in new or any(k in THEMES for k in new):  # only "lock" -> keep login
+        check(layout, style, '')
+        put(data, layout, style)
+    if lock is not None:
+        if not isinstance(lock, dict):
+            sys.exit(FORM)
+        check(lock.get('layout', {}), lock.get('style', {}), 'lock.')
+        put(data.setdefault('lock', {}), lock.get('layout', {}), lock.get('style', {}), True)
+with open(path + '.tmp', 'w') as f:
+    json.dump(data, f, indent=2, ensure_ascii=False)
+    f.write('\n')
+os.replace(path + '.tmp', path)
+print('Login:', json.dumps({k: data[k] for k in ('layout', 'style') if k in data}, ensure_ascii=False))
+if 'lock' in data:
+    print('Lock:', json.dumps({k: data['lock'][k] for k in ('layout', 'style') if k in data['lock']}, ensure_ascii=False))
+PYEOF
+    # missing fonts: warn only, copying is a separate command (algdm font)
+    local f
+    while IFS= read -r f; do
+        [[ -n $f && -z $(fc-list "$f" family) ]] || continue
+        echo "warning: \"$f\" is not a system font – install it: sudo algdm font \"$f\"" >&2
+    done < <(python3 -I -c 'import json,sys
+d = json.load(open(sys.argv[1]))
+st = [*d.get("style", {}).values(), *d.get("lock", {}).get("style", {}).values()]
+print("\n".join(sorted({f for s in st for f in s.get("fonts", {}).values()})))' "$CONF")
+}
+
+font_notice() {
+    [[ -n ${FONT_NOTICED:-} ]] && return
+    FONT_NOTICED=1
+    echo "Installing font: this may take a few seconds, and the screen may freeze briefly." >&2
+}
+
+# Google Font -> /usr/local/share/fonts/algdm/google/<Family>/ (TTF, all weights and italics)
+cmd_font() {
+    local fam=${1:-}
+    [[ -n $fam ]] || die "usage: algdm font \"<family name>\""
+    need_root font "$fam"
+    [[ -n $(fc-list "$fam" family) ]] && { echo "$fam: already a system font"; return 0; }
+    font_notice
+    # 1. user font (~/.local/share/fonts) -> copy
+    local u=${SUDO_USER:-} files=()
+    if [[ -n $u ]]; then
+        mapfile -t files < <(runuser -u "$u" -- fc-list "$fam" file | sed 's/: *$//' | grep '^/home/')
+    fi
+    if (( ${#files[@]} )); then
+        local dst=$FONT_DST/user/${fam// /}
+        install -d -m 755 "$FONT_DST/user" "$dst"
+        # read with the user's permissions (no symlink to root files)
+        local x
+        for x in "${files[@]}"; do
+            runuser -u "$u" -- cat -- "$x" >"$dst/$(basename -- "$x")" || die "cannot read font file: $x"
+            chmod 644 "$dst/$(basename -- "$x")"
+        done
+        fc-cache "$FONT_DST" >/dev/null
+        echo "$fam: ${#files[@]} files → $dst"
+        return 0
+    fi
+    # 2. Google Fonts -> download
+    install -d -m 755 "$FONT_DST"
+    python3 -I - "$fam" "$FONT_DST/google" <<'PYEOF' || return 1
+import json, os, re, sys, urllib.parse, urllib.request
+fam, root = sys.argv[1:]
+UA = {'User-Agent': 'curl/8'}  # old UA -> css2 serves TTF
+get = lambda u: urllib.request.urlopen(urllib.request.Request(u, headers=UA), timeout=30).read()
+meta = get('https://fonts.google.com/metadata/fonts').decode()
+meta = json.loads(meta[meta.index('{'):])['familyMetadataList']
+hit = next((m for m in meta if m['family'].casefold() == fam.casefold()), None)
+if not hit:
+    sys.exit(f'no such Google Font: {fam}')
+fam = hit['family']
+keys = sorted(hit['fonts'], key=lambda k: (k.endswith('i'), int(k.rstrip('i'))))
+spec = ';'.join(f"{1 if k.endswith('i') else 0},{k.rstrip('i')}" for k in keys)
+css = get('https://fonts.googleapis.com/css2?family=' + urllib.parse.quote(fam) + ':ital,wght@' + spec).decode()
+dst = os.path.join(root, re.sub(r'[^\w.-]', '', fam.replace(' ', '')))
+os.makedirs(dst, exist_ok=True)
+n = 0
+for block in re.findall(r'@font-face\s*{(.*?)}', css, re.S):
+    style = re.search(r'font-style:\s*(\w+)', block).group(1)
+    weight = re.search(r'font-weight:\s*(\d+)', block).group(1)
+    url = re.search(r'url\((https://[^)]+\.ttf)\)', block)
+    if not url:
+        continue
+    out = os.path.join(dst, f"{fam.replace(' ', '')}-{weight}{'Italic' if style == 'italic' else ''}.ttf")
+    with open(out, 'wb') as f:
+        f.write(get(url.group(1)))
+    os.chmod(out, 0o644)
+    n += 1
+if not n:
+    sys.exit('Google Fonts returned no TTF files')
+for d in (root, dst):
+    os.chmod(d, 0o755)
+print(f'{fam}: {n} files → {dst}')
+PYEOF
+    fc-cache "$FONT_DST" >/dev/null
+}
+
+cmd_hdr_peak() {
+    local v=${1:-}
+    [[ $v =~ ^[0-9]+$ ]] && (( v >= 400 && v <= 10000 )) || die "usage: algdm hdr-peak <400–10000> (nits, default and minimum: 400)"
+    need_root hdr-peak "$v"
+    [[ -d $EXT_DST ]] || die "not installed yet – run in the downloaded source folder: sudo ./install.sh"
+    conf_set hdrPeak "$v"
+    echo "HDR peak brightness: $v nits (HDR monitor and HDR video only)"
+}
+
+# off: "disabled": true in config.json -> the extension leaves GNOME's screens alone (lock screen: at
+# the next lock; login screen: after logging out). The design itself stays, `on` brings it back.
+cmd_power() {
+    local v=$1
+    need_root "$v"
+    [[ -f $CONF ]] || die "no design applied yet – GNOME's own screens are already shown"
+    set_disabled "$v"
+    if [[ $v == off ]]; then echo "Switched off: log out to see GNOME's own login and lock screen."
+    else echo "Switched on: log out to see the design again."; fi
+}
+set_disabled() {
+    python3 -I - "$CONF" "$1" <<'EOF' || die "cannot write $CONF"
+import json, os, sys
+path, v = sys.argv[1:]
+data = json.load(open(path))
+if v == 'off':
+    data['disabled'] = True
+elif data.pop('disabled', None) is None:
+    sys.exit(0)
+with open(path + '.tmp', 'w') as f:
+    json.dump(data, f, indent=2, ensure_ascii=False)
+    f.write('\n')
+os.replace(path + '.tmp', path)
+EOF
+    chmod 644 "$CONF"
+}
+
+cmd_status() {
+    echo "Extension: $([[ -d $EXT_DST ]] && echo installed || echo "not installed")"
+    echo "dconf:     $([[ -f $DCONF_FILE ]] && echo enabled || echo "not set")"
+    if [[ ! -f $CONF ]]; then
+        echo "Design:    none applied yet – GNOME's own login and lock screen (make one: algdm design)"
+        return 0
+    fi
+    [[ $(conf_get disabled) != True ]] || echo "State:     SWITCHED OFF – GNOME's own login and lock screen (back: algdm on)"
+    echo "Theme:     $(conf_get theme)"
+    local peak; peak=$(conf_get hdrPeak)
+    echo "HDR:       $(conf_get videoHdr | sed 's/^$/auto/'), peak ${peak:-400} nits"
+    python3 -I - "$CONF" <<'PYEOF'
+import json, sys
+try: c = json.load(open(sys.argv[1]))
+except Exception: c = {}
+for name, d in (('Login', c), ('Lock', {**c, **c.get('lock', {})})):
+    bg = f"image – {d.get('image')}" if d.get('background') == 'image' else f"video – {d.get('video', '')}"
+    print(f"{name}: {bg}")
+    if d.get('background') != 'image' and d.get('ecoImage'):
+        print(f"  eco mode: on battery image – {d['ecoImage']}")
+    print(f"  layout: {json.dumps(d.get('layout', {}), ensure_ascii=False)}")
+if 'lock' not in c:
+    print('  (the lock screen has no settings of its own: it uses the login settings)')
+PYEOF
+    local u=${SUDO_USER:-$USER} run=()
+    [[ $EUID -eq 0 ]] && run=(runuser -u "$u" --)
+    echo "Lock screen in the session of $u: $("${run[@]}" gsettings get org.gnome.shell enabled-extensions 2>/dev/null | grep -q "$UUID" && echo enabled || echo "disabled (gnome-extensions enable $UUID)")"
+    echo "Display manager: $(basename "$(readlink -f /etc/systemd/system/display-manager.service 2>/dev/null)" .service)"
+}
+
+cmd_preview() {
+    local mode=gdm lock=
+    if [[ ${1:-} == --lock ]]; then mode=user lock=1; shift; fi
+    local theme=${1:-$(conf_get theme)} out=${2:-$PWD/algdm-preview.png}
+    theme=$(old_theme "${theme:-river}")
+    valid_theme "$theme" || die "theme: ${THEMES[*]}"
+    local video
+    video=$(conf_get video); [[ -f $video ]] || video=$DEFAULT_VIDEO; [[ -f $video ]] || video=$DEFAULT_SRC
+    local T  # (trap: global PREVIEW_TMP)
+    T=$(mktemp -d); PREVIEW_TMP=$T
+    trap 'rm -rf "$PREVIEW_TMP"' EXIT
+    mkdir -p "$T/share/gnome-shell/extensions" "$T/config" "$T/data/fonts"
+    [[ -n ${ALGDM_PREVIEW_FONTCONF:-} ]] && cp -r "$ALGDM_PREVIEW_FONTCONF" "$T/config/fontconfig"  # e.g. ~/.config/fontconfig: test user font settings
+    ln -s "$EXT_SRC" "$T/share/gnome-shell/extensions/$UUID"
+    if [[ -n ${ALGDM_PREVIEW_SCALE:-} ]]; then  # e.g. 1.5: test fractional scaling
+        local sz=${ALGDM_PREVIEW_SIZE:-2560x1440}
+        cat > "$T/config/monitors.xml" <<EOF
+<monitors version="2"><configuration><layoutmode>logical</layoutmode><logicalmonitor><x>0</x><y>0</y><scale>$ALGDM_PREVIEW_SCALE</scale><primary>yes</primary>
+<monitor><monitorspec><connector>Meta-0</connector><vendor>MetaVendor</vendor><product>MetaVirtualMonitor</product><serial>0x00</serial></monitorspec>
+<mode><width>${sz%x*}</width><height>${sz#*x}</height><rate>60.000</rate></mode></monitor></logicalmonitor></configuration></monitors>
+EOF
+    fi
+    ALGDM_PREVIEW_ECO=${ALGDM_PREVIEW_ECO:-} python3 -I - "$CONF" "$T/config.json" "$theme" "$video" "${ALGDM_PREVIEW_LAYOUT:-}" "${ALGDM_PREVIEW_IMAGE:-}" "$lock" <<'PYEOF'
+import json, os, sys
+src, dst, theme, video, extra, image, lock = sys.argv[1:]
+try: c = json.load(open(src))
+except Exception: c = {}
+bg = {'background': 'image', 'image': os.path.abspath(image)} if image else \
+     ({'background': 'image', 'image': c['image']} if c.get('background') == 'image' and c.get('image') else {})
+layout, style = c.get('layout', {}), c.get('style', {})
+if extra:
+    e = json.loads(open(extra).read() if not extra.lstrip().startswith('{') else extra)
+    layout, style = e.get('layout', e), e.get('style', {})
+out = {'theme': theme, 'video': video, 'hidePanel': True, 'layout': layout, 'style': style, **bg}
+eco = os.environ.get('ALGDM_PREVIEW_ECO') or c.get('ecoImage')  # eco image; ALGDM_PREVIEW_BATTERY=1 simulates battery
+if eco: out['ecoImage'] = os.path.abspath(eco)
+if lock and isinstance(c.get('lock'), dict):  # lock branch (video only if the file exists)
+    out['lock'] = {k: v for k, v in c['lock'].items() if k != 'video' or os.path.isfile(v)}
+json.dump(out, open(dst, 'w'))
+PYEOF
+    out=$(realpath -m "$out")
+    rm -f "$out"
+    (
+        export XDG_DATA_DIRS=$T/share:/usr/local/share:/usr/share XDG_CONFIG_HOME=$T/config XDG_DATA_HOME=$T/data
+        export GDM_GREETER_TEST=1 ALGDM_CONFIG=$T/config.json ALGDM_SHOT=$out ALGDM_TEXT=password ALGDM_LOG=$T/log
+        [[ -n $lock ]] && export ALGDM_LOCK=1 ALGDM_SHOT_DELAY=6
+        [[ -n ${ALGDM_PREVIEW_BATTERY:-} ]] && export ALGDM_ON_BATTERY=$ALGDM_PREVIEW_BATTERY
+        unset WAYLAND_DISPLAY DISPLAY
+        dbus-run-session -- bash -c "dconf write /org/gnome/shell/enabled-extensions \"['$UUID']\"; ${ALGDM_PREVIEW_DCONF:-} timeout 30 gnome-shell --headless --virtual-monitor ${ALGDM_PREVIEW_SIZE:-2560x1440} --mode=$mode --no-x11 --wayland-display=algdm-preview-$$" >/dev/null 2>&1
+    ) || true
+    [[ -f $T/log ]] && sed 's/^/  /' "$T/log"
+    [[ -s $out ]] || die "no screenshot was taken"
+    echo "$out"
+}
+
+# The folder the designer page runs from: the source dir when writable (development), otherwise
+# a copy in the user's data dir (browsers key saved state to the page path, so it must be stable)
+designer_dir() {
+    if [[ -w $SRC_DIR/preview ]]; then echo "$SRC_DIR/preview"; else echo "${XDG_DATA_HOME:-$HOME/.local/share}/algdm/designer"; fi
+}
+
+# Apply outcome for the designer, which re-reads apply-result.js until its request id shows up
+# (only for links that carry one: &r=<id>)
+apply_result() {
+    [[ -n ${APPLY_RID:-} ]] || return 0
+    local dir; dir=$(designer_dir)
+    [[ -d $dir ]] || return 0
+    python3 -I - "$dir/apply-result.js" "$APPLY_RID" "$1" "$2" <<'PYEOF' || true
+import json, os, sys
+out, rid, ok, msg = sys.argv[1:]
+os.umask(0o077)
+with open(out + '.tmp', 'w') as f:
+    f.write('window.ALGDM_APPLY_RESULT = ' + json.dumps({'r': rid, 'ok': ok == '1', 'msg': msg}, ensure_ascii=False) + ';\n')
+os.replace(out + '.tmp', out)
+PYEOF
+}
+
+cmd_design() {
+    [[ $EUID -ne 0 ]] || die "run it as your own user"
+    local dir=$SRC_DIR/preview
+    [[ -f $dir/index.html ]] || die "designer not found: $dir/index.html"
+    if [[ ! -w $dir ]]; then
+        dir=$(designer_dir)
+        install -d -m 700 "$dir"
+        cmp -s "$SRC_DIR/preview/index.html" "$dir/index.html" || install -m 644 "$SRC_DIR/preview/index.html" "$dir/index.html"
+    fi
+    local who
+    who=$(getent passwd "$USER" | cut -d: -f5 | cut -d, -f1)
+    # system fonts only: the greeter (gdm-greeter) cannot see ~/.local/share/fonts
+    ALGDM_WHO=${who:-$USER} ALGDM_HANDLER=$([[ -f $DESKTOP_URL ]] && echo 1) ALGDM_TOKEN=$(link_token) ALGDM_DEV=$(dev_mode && echo 1) \
+    python3 -I - "$dir/fonts.js" "$CONF" <<'PYEOF'
+import base64, json, os, re, subprocess, sys
+os.umask(0o077)  # fonts.js holds the link token: user-only from creation
+out, conf = sys.argv[1:]
+if os.path.exists(out):
+    os.chmod(out, 0o600)
+lines = subprocess.run(['fc-list', '--format', '%{file}\t%{family[0]}\n'], capture_output=True, text=True).stdout.splitlines()
+pairs = [l.split('\t', 1) for l in lines if '\t' in l]
+fams = sorted({f for p, f in pairs if f and not p.startswith('/home/')}, key=str.casefold)
+user = sorted({f for p, f in pairs if f and p.startswith('/home/')} - set(fams), key=str.casefold)
+with open(out, 'w') as f:
+    f.write('// Generated by: algdm design\n')
+    f.write('window.SYSTEM_FONTS = ' + json.dumps(fams, ensure_ascii=False) + ';\n')
+    f.write('window.USER_FONTS = ' + json.dumps(user, ensure_ascii=False) + ';\n')
+    f.write('window.SYSTEM_USER = ' + json.dumps(os.environ.get('ALGDM_WHO', ''), ensure_ascii=False) + ';\n')
+    # AccountsService avatar (what the greeter shows), if readable
+    icon = '/var/lib/AccountsService/icons/' + os.environ.get('USER', '')
+    # the accounts GDM lists (regular users with a login shell, not system accounts): the designer's user picker
+    import pwd
+    def acct_system(n):
+        try:
+            return 'SystemAccount=true' in open('/var/lib/AccountsService/users/' + n).read()
+        except OSError:
+            return False
+    users = []
+    for p in sorted(pwd.getpwall(), key=lambda p: p.pw_uid):
+        if 1000 <= p.pw_uid < 60000 and not p.pw_shell.endswith(('nologin', '/false')) and not acct_system(p.pw_name):
+            ic = '/var/lib/AccountsService/icons/' + p.pw_name
+            users.append({'id': p.pw_name, 'name': p.pw_gecos.split(',')[0] or p.pw_name,
+                          'icon': ic if os.access(ic, os.R_OK) and os.path.isfile(ic) else ''})
+    f.write('window.SYSTEM_USERS = ' + json.dumps(users, ensure_ascii=False) + ';\n')
+    sessions = []  # GDM's session list (the DE switch menu)
+    for d in ('/usr/share/wayland-sessions', '/usr/share/xsessions'):
+        try:
+            files = sorted(os.listdir(d))
+        except OSError:
+            continue
+        for fn in files:
+            try:
+                kv = dict(l.split('=', 1) for l in open(os.path.join(d, fn)).read().split('[Desktop Entry]', 1)[-1].split('\n[', 1)[0].splitlines() if '=' in l)
+            except (OSError, UnicodeDecodeError):
+                continue
+            if fn.endswith('.desktop') and kv.get('Name') and kv.get('NoDisplay') != 'true' and kv.get('Hidden') != 'true' and kv['Name'] not in sessions:
+                sessions.append(kv['Name'])
+    f.write('window.SYSTEM_SESSIONS = ' + json.dumps(sorted(sessions), ensure_ascii=False) + ';\n')
+    f.write('window.SYSTEM_AVATAR = ' + json.dumps(icon if os.access(icon, os.R_OK) and os.path.isfile(icon) else '') + ';\n')
+    f.write('window.ALGDM_HANDLER = ' + ('true' if os.environ.get('ALGDM_HANDLER') else 'false') + ';\n')
+    f.write('window.ALGDM_TOKEN = ' + json.dumps(os.environ.get('ALGDM_TOKEN', '')) + ';\n')
+    f.write('window.ALGDM_DEV = ' + ('true' if os.environ.get('ALGDM_DEV') else 'false') + ';\n')  # dev_mode
+    f.write('window.ALGDM_RESULTS = true;\n')  # `algdm url` reports the apply outcome (apply-result.js)
+    try:  # the real (localised) Videos folder, e.g. ~/Videók
+        videos = subprocess.run(['xdg-user-dir', 'VIDEOS'], capture_output=True, text=True).stdout.strip()
+    except OSError:
+        videos = ''
+    home = os.environ.get('HOME', '')
+    f.write('window.ALGDM_DIRS = ' + json.dumps({'home': home, 'videos': videos or os.path.join(home, 'Videos')},
+            ensure_ascii=False) + ';\n')
+# Google Fonts (by popularity) minus installed ones; weights as hundreds digits ("147" = 100, 400, 700)
+gf = []
+try:
+    import urllib.request
+    t = urllib.request.urlopen(urllib.request.Request('https://fonts.google.com/metadata/fonts', headers={'User-Agent': 'curl/8'}), timeout=20).read().decode()
+    meta = json.loads(t[t.index('{'):])['familyMetadataList']
+    have = {x.casefold() for x in fams}
+    for m in sorted(meta, key=lambda m: m.get('popularity', 1e9)):
+        if m['family'].casefold() in have:
+            continue
+        w = sorted({int(k.rstrip('i')) // 100 for k in m['fonts'] if not k.endswith('i')} & set(range(1, 10)))
+        gf.append([m['family'], ''.join(map(str, w)) or '4'])
+except Exception as e:
+    print(f'Could not download the Google Fonts list ({e}); skipped', file=sys.stderr)
+# system config: the designer starts from it when the browser has no saved state
+try:
+    sysconf = json.load(open(conf))
+except Exception:
+    sysconf = None
+off = isinstance(sysconf, dict) and sysconf.pop('disabled', False) is True  # algdm off
+with open(out, 'a') as f:
+    f.write('window.SYSTEM_CONFIG = ' + json.dumps(sysconf, ensure_ascii=False) + ';\n')
+    f.write('window.ALGDM_OFF = ' + ('true' if off else 'false') + ';\n')
+    # installed video sizes (bytes): the designer warns about large files
+    vdir = '/usr/local/share/algdm/videos'
+    sizes = {n: os.path.getsize(os.path.join(vdir, n)) for n in (os.listdir(vdir) if os.path.isdir(vdir) else [])}
+    f.write('window.SYSTEM_VIDEO_SIZES = ' + json.dumps(sizes, ensure_ascii=False) + ';\n')
+    # system language (greeter) and the user's language (lock screen) -> clock/date locale and the
+    # GNOME Shell translations the screens show (same strings as themes.js TEXT)
+    try:
+        lc = dict(re.findall(r'^(\w+)="?([^"\n]*?)"?$', open('/etc/locale.conf').read(), re.M))
+    except Exception:
+        lc = {}
+    env = os.environ.get
+    lang = lc.get('LC_TIME') or lc.get('LANG') or env('LANG', '')
+    user_lang = env('LC_ALL') or env('LC_TIME') or env('LANG') or lang
+    os_name = 'Linux'
+    try:
+        os_name = re.search(r'^NAME="?([^"\n]*?)"?$', open('/etc/os-release').read(), re.M).group(1)
+    except Exception:
+        pass
+    import gettext
+    def screen_texts(*langs):
+        langs = [x for x in langs if x and x not in ('C', 'POSIX')]
+        tr = gettext.translation('gnome-shell', '/usr/share/locale', languages=langs or None, fallback=True).gettext
+        bare = lambda s: tr(s).removesuffix('…')
+        return {'restart': bare('Restart…'), 'powerOff': bare('Power Off…'), 'switchUser': bare('Switch User…'),
+                'notListed': tr('Not listed?'), 'password': tr('Password'), 'username': tr('Username'), 'session': tr('Choose Session'),
+                'welcome': tr('Welcome to %s').replace('%s', os_name),
+                'error': tr('Sorry, that didn’t work. Please try again.')}
+    texts = {'login': screen_texts(lc.get('LC_MESSAGES'), lc.get('LANG')),
+             'lock': screen_texts(env('LC_ALL'), env('LC_MESSAGES'), env('LANG'))}
+    # available weights per family (CSS 100-900); variable fonts: full range in steps of 100
+    FC = [(0, 100), (40, 200), (50, 300), (55, 350), (75, 380), (80, 400), (100, 500), (180, 600), (200, 700), (205, 800), (210, 900), (215, 1000)]
+    def ot(w):
+        for (a, x), (b, y) in zip(FC, FC[1:]):
+            if w <= b:
+                return x + (y - x) * (w - a) / (b - a)
+        return 1000
+    weights = {}
+    for l in subprocess.run(['fc-list', '--format', '%{family[0]}\t%{weight}\n'], capture_output=True, text=True).stdout.splitlines():
+        fam, _, w = l.partition('\t')
+        m = re.fullmatch(r'\[(\S+) (\S+)\]', w.strip())
+        try:
+            ws = range(int(-(-ot(float(m[1])) // 100)) * 100, int(ot(float(m[2]))) + 1, 100) if m else [round(ot(float(w)) / 100) * 100]
+        except ValueError:
+            continue
+        weights.setdefault(fam, set()).update(x for x in ws if 100 <= x <= 900)
+    f.write('window.FONT_WEIGHTS = ' + json.dumps({k: sorted(v) for k, v in sorted(weights.items()) if k and v}, ensure_ascii=False, separators=(',', ':')) + ';\n')
+    f.write('window.SYSTEM_LANG = ' + json.dumps(lang) + ';\n')
+    f.write('window.USER_LANG = ' + json.dumps(user_lang) + ';\n')
+    f.write('window.SCREEN_TEXT = ' + json.dumps(texts, ensure_ascii=False) + ';\n')
+    f.write('window.GOOGLE_FONTS = ' + json.dumps(gf, ensure_ascii=False, separators=(',', ':')) + ';\n')
+print(f'{len(fams)} system fonts, {len(user)} user-only, {len(gf)} Google Fonts')
+PYEOF
+    chmod 600 "$dir/fonts.js"
+    [[ ${1:-} == --no-open ]] || xdg-open "$dir/index.html" >/dev/null 2>&1 &
+    echo "$dir/index.html"
+}
+
+# Apply a designer payload in one step (root). The file is written by `algdm url`:
+# {"v":1, "theme":"river", "config":{layout, style, lock}, "fonts":["Ovo"], "hdrPeak":400,
+#  "bg":{"login":{"kind":"video","file":"/abs/path"|"default"}, "lock":{…}}}
+# Validates everything first; restores the previous config.json on failure.
+cmd_apply() {
+    local f=${1:-}
+    [[ -f $f ]] || die "usage: algdm apply <design.json>"
+    need_root apply "$(realpath "$f")"
+    [[ -d $EXT_DST ]] || die "not installed yet – run in the downloaded source folder: sudo ./install.sh"
+    local tmp; tmp=$(mktemp -d)
+    # shellcheck disable=SC2064
+    trap "rm -rf '$tmp'" EXIT
+    python3 -I - "$f" "$tmp" "${THEMES[@]}" <<'PYEOF' || die "invalid design file"
+import json, os, re, sys
+src, out, *themes = sys.argv[1:]
+try:
+    d = json.load(open(src))
+except ValueError as e:
+    sys.exit(f'algdm: invalid JSON: {e}')
+def bad(msg):
+    sys.exit(f'algdm: {msg}')
+if not isinstance(d, dict) or d.get('v') != 1:
+    bad('not an algdm design (v: 1)')
+if d.get('theme') not in themes:
+    bad(f'theme: {"|".join(themes)}')
+if not isinstance(d.get('config'), dict):
+    bad('config missing')
+steps = []
+for fam in d.get('fonts', []):
+    if not isinstance(fam, str) or not re.fullmatch(r'[\w .+-]{1,64}', fam):
+        bad(f'invalid font name: {fam!r}')
+    steps.append(['font', fam])
+for scr, bg in (d.get('bg') or {}).items():
+    if scr not in ('login', 'lock') or not isinstance(bg, dict) or bg.get('kind') not in ('video', 'image'):
+        bad(f'invalid background: {scr}')
+    file = bg.get('file')
+    if not isinstance(file, str) or not (file == 'default' and bg['kind'] == 'video' or os.path.isabs(file)):
+        bad(f'background file must be an absolute path: {scr}')
+    steps.append([bg['kind'], '--lock' if scr == 'lock' else '', file])
+    if 'eco' in bg:
+        eco = bg['eco']
+        if not isinstance(eco, str) or not (eco == 'off' or os.path.isabs(eco)):
+            bad(f'eco image must be an absolute path or off: {scr}')
+        if eco != 'off' and bg['kind'] != 'video':
+            eco = 'off'
+        steps.append(['eco', '--lock' if scr == 'lock' else '', eco])
+if 'hdrPeak' in d:
+    v = d['hdrPeak']
+    if isinstance(v, bool) or not isinstance(v, int) or not 400 <= v <= 10000:
+        bad('hdrPeak: 400–10000')
+    steps.append(['hdr-peak', str(v)])
+steps.append(['theme', d['theme']])
+json.dump(d['config'], open(os.path.join(out, 'layout.json'), 'w'))
+with open(os.path.join(out, 'steps'), 'wb') as f:
+    for s in steps:
+        f.write('\x1f'.join(s).encode() + b'\0')
+PYEOF
+    # validate the layout on a copy before changing anything
+    if [[ -f $CONF ]]; then cp "$CONF" "$tmp/check.json"; else echo '{}' > "$tmp/check.json"; APPLY_FIRST=1; fi
+    ( CONF=$tmp/check.json; cmd_layout "$tmp/layout.json" >/dev/null ) || die "the layout was rejected, nothing changed"
+    [[ -n ${APPLY_FIRST:-} ]] || cp -p "$CONF" "$CONF.bak"
+    local rec kind a b user=${SUDO_USER:-} n=0 new_fonts=""
+    while IFS= read -r -d '' rec; do
+        IFS=$'\x1f' read -r kind a b <<<"$rec"
+        case $kind in
+            video|image|eco)
+                # only files the calling user can read, and that really are images/videos
+                # resolved path (../ and symlinks can't bypass it); unknown caller = reject
+                if [[ $b != default && $b != off ]]; then
+                    b=$(realpath -e -- "$b") || apply_failed "no such file: $b"
+                    if [[ $b != "$VIDEOS"/* && $b != "$IMAGES"/* ]]; then
+                        [[ -n $user ]] || apply_failed "unknown calling user"
+                        # read once with the caller's permissions into a root-only dir, so swapping
+                        # the file/symlink between check and copy has no effect (TOCTOU)
+                        local own; own=$tmp/m$((++n)); install -d -m 700 "$own"
+                        runuser -u "$user" -- cat -- "$b" >"$own/$(basename -- "$b")" 2>/dev/null ||
+                            apply_failed "not readable by $user: $b"
+                        b=$own/$(basename -- "$b")
+                    fi
+                fi
+                ( "cmd_$kind" ${a:+"$a"} "$b" ) || apply_failed "background ($kind) failed" ;;
+            font)
+                local said; said=$( cmd_font "$a" ) || apply_failed "font failed: $a"
+                echo "$said"
+                # a newly installed font reaches GNOME Shell only in a new session
+                [[ $said == *"already a system font" ]] || new_fonts=1 ;;
+            hdr-peak) ( cmd_hdr_peak "$a" ) || apply_failed "HDR peak failed" ;;
+            theme) ( cmd_theme "$a" ) || apply_failed "theme failed" ;;
+        esac
+    done < "$tmp/steps"
+    ( cmd_layout "$tmp/layout.json" >/dev/null ) || apply_failed "layout failed"
+    set_disabled on  # applying a design switches it back on
+    rm -f "$CONF.bak"
+    enable_for_user
+    echo "Applied."
+    [[ -z $new_fonts ]] || echo "New fonts: log out and back in."
+}
+
+apply_failed() {
+    if [[ -n ${APPLY_FIRST:-} ]]; then rm -f "$CONF"; else [[ -f $CONF.bak ]] && mv -f "$CONF.bak" "$CONF"; fi
+    die "$1 – previous settings restored"
+}
+
+# algdm://apply?t=<token>&c=<base64url JSON> -> as the user: resolve file names in their home,
+# then pkexec algdm apply (native password dialog); the result goes to the designer
+# Secret shared by the designer and the algdm:// handler: foreign web pages don't know it,
+# so their links are rejected (stored in fonts.js, readable only by the user)
+link_token() {
+    local f=${XDG_CONFIG_HOME:-$HOME/.config}/algdm/token
+    if [[ ! -s $f ]]; then
+        install -d -m 700 "$(dirname "$f")"
+        (umask 077; head -c 24 /dev/urandom | base64 | tr '+/' '-_' >"$f")
+    fi
+    cat "$f"
+}
+
+# Loop Video Editor job state for the designer (cut-result.js, re-read until its request id shows up):
+# state running|done|fail, message, frames done, frames total, output path
+# (the frame and pick-dir links: the same in frame-result.js / pick-result.js)
+RES_FILE=cut-result.js RES_VAR=ALGDM_CUT_RESULT FAIL_TITLE="Video not made"
+cut_result() {
+    [[ -n ${CUT_RID:-} ]] || return 0
+    local dir; dir=$(designer_dir)
+    [[ -d $dir ]] || return 0
+    python3 -I - "$dir/$RES_FILE" "$RES_VAR" "$CUT_RID" "$@" <<'PYEOF' || true
+import json, os, sys
+out, var, rid, state, msg, frame, total, path = (sys.argv[1:] + [''] * 8)[:8]
+d = {'r': rid, 'state': state, 'msg': msg}
+if frame.isdigit() and total.isdigit() and int(total):
+    d['done'] = min(1, int(frame) / int(total))
+if path:
+    home = os.environ.get('HOME', '')
+    folder = os.path.dirname(path)
+    d.update(path=path, file=os.path.basename(path), dir='~' + folder[len(home):] if home and folder.startswith(home) else folder)
+    if state == 'done' and os.path.isfile(path):
+        d['size'] = os.path.getsize(path)
+os.umask(0o077)
+with open(out + '.tmp', 'w') as f:
+    f.write('window.' + var + ' = ' + json.dumps(d, ensure_ascii=False) + ';\n')
+os.replace(out + '.tmp', out)
+PYEOF
+}
+cut_fail() {  # designer state, then stop
+    echo "$FAIL_TITLE: $1" >&2
+    cut_result fail "$1"
+    exit 1
+}
+
+# Loop Video Editor link payload -> algdm-cut arguments (strict whitelist: exact file name, numbers, an allowed
+# folder); a first line "ERR:<message>" is meant for the user. $1 = cut|frame, $2 = base64url JSON
+cut_args() {
+    python3 -I - "$1" "$2" "$(xdg-user-dir VIDEOS 2>/dev/null || echo "$HOME/Videos")" <<'PYEOF'
+import os
+def dest_ok(p):  # an existing, writable folder in the home folder or on a mounted drive
+    p, user = os.path.realpath(p), os.environ.get('USER', '')
+    roots = [os.path.realpath(os.environ.get('HOME', '/nonexistent'))] + [f'/run/media/{user}', f'/media/{user}']
+    return any(p == r or p.startswith(r + '/') for r in roots) and os.path.isdir(p) and os.access(p, os.W_OK | os.X_OK)
+import base64, json, os, re, sys
+mode, c, videos = sys.argv[1:]
+if len(c) > 4000:
+    sys.exit('algdm: link too long')
+try:
+    d = json.loads(base64.urlsafe_b64decode(c + '=' * (-len(c) % 4)))
+except Exception as e:
+    sys.exit(f'algdm: broken link ({e})')
+num = lambda k, lo, hi: isinstance(d.get(k), (int, float)) and not isinstance(d.get(k), bool) and lo <= d[k] <= hi
+f = d.get('file') if isinstance(d, dict) else None
+if not isinstance(f, str) or not f or len(f) > 255 or any(ch in f for ch in '/\\') or not f.isprintable() or f.startswith(('.', '-')):
+    sys.exit(f'algdm: bad file name: {f!r}')
+out = [f]
+if mode == 'frame':
+    if not num('t', 0, 86400): sys.exit('algdm: bad frame time')
+    out += ['--frame', f"{d['t']:.3f}".rstrip('0').rstrip('.')]
+elif 'start' in d or 'end' in d:
+    if not (num('start', 0, 86400) and num('end', 0, 86400) and d['end'] > d['start']):
+        sys.exit('algdm: bad time range')
+    out += [f"{d['start']:.3f}".rstrip('0').rstrip('.'), f"{d['end']:.3f}".rstrip('0').rstrip('.')]
+if mode == 'cut' and d.get('loop'):
+    if not num('loop', 0.04, 10): sys.exit('algdm: bad loop length')
+    out += ['-l', f"{d['loop']:.2f}".rstrip('0').rstrip('.')]
+if mode == 'cut' and 'q' in d:
+    if not (num('q', 1, 100) and float(d['q']).is_integer()): sys.exit('algdm: bad quality')
+    out += ['-q', str(int(d['q']))]
+if d.get('r'):
+    if not (num('r', 144, 4320) and float(d['r']).is_integer()): sys.exit('algdm: bad resolution')
+    out += ['-r', str(int(d['r']))]
+# which of several same-named files (as the browser saw it)
+if num('size', 0, 1e13) and float(d['size']).is_integer():
+    out += ['--size', str(int(d['size']))]
+if num('mtime', 0, 1e11):
+    out += ['--mtime', str(int(d['mtime']))]
+# where to save: the Videos folder, next to the source (algdm-cut's default), or a folder from the dialog
+dest = d.get('dest', 'source')
+if dest == 'videos':
+    dest = videos
+elif dest != 'source':
+    if not isinstance(dest, str) or not dest.startswith('/') or len(dest) > 4096 or not dest.isprintable():
+        sys.exit('algdm: bad folder')
+    if not dest_ok(dest):
+        home = os.environ.get('HOME', '')
+        shown = '~' + dest[len(home):] if home and dest.startswith(home + '/') else dest
+        print(f'ERR:{shown} cannot be used (missing, not writable, or outside your home folder and mounted drives). Choose another folder.')
+        sys.exit()
+print('\n'.join(out + ['-n'] + ([] if dest == 'source' else [dest])))
+PYEOF
+}
+
+# algdm://frame?t=<token>&r=<request id>&c=<base64url JSON {file, t, r, size, mtime, dest}>
+# -> one WebP of the frame shown at t seconds, next to where the videos go
+frame_url() {
+    local url=$1 tok
+    RES_FILE=frame-result.js RES_VAR=ALGDM_FRAME_RESULT FAIL_TITLE="Frame not saved"
+    tok=${url#algdm://frame?t=}; tok=${tok%%&*}
+    [[ $tok == "$(link_token)" ]] || { notify "$FAIL_TITLE" "This request did not come from your Login Screen Designer. Open the designer with “algdm design” and try again."; die "link token mismatch"; }
+    [[ $url =~ ^algdm://frame\?t=[^\&]*\&r=([A-Za-z0-9]{1,32})\&c= ]] && CUT_RID=${BASH_REMATCH[1]}
+    local cut=$SRC_DIR/algdm-cut; [[ -x $cut ]] || cut=$CUT_BIN
+    [[ -x $cut ]] || cut_fail "The video tool (algdm-cut) is missing. Reinstall algdm: run “sudo ./install.sh” in its source folder."
+    local args=() log=${XDG_RUNTIME_DIR:-/tmp}/algdm-frame.log res out
+    mapfile -t args < <(cut_args frame "${url#*&c=}") || true
+    [[ ${args[0]:-} != ERR:* ]] || cut_fail "${args[0]#ERR:}"
+    (( ${#args[@]} >= 3 )) || cut_fail "The request from the designer was damaged. Reload the designer and try again."
+    cut_result running
+    if "$cut" "${args[@]}" >"$log" 2>&1; then
+        res=$(grep -m1 '^Done: ' "$log"); out=${res#Done: }; out=${out%% – *}
+        cut_result done "" "" "" "$out"
+        echo "$res"
+    else
+        cat "$log" >&2
+        cut_fail "$(grep 'algdm-cut:' "$log" | tail -1 | sed 's/^algdm-cut: //')"
+    fi
+}
+
+# algdm://pick-dir?t=<token>&r=<request id>[&d=<base64url start folder>] -> the system folder dialog
+# (xdg-desktop-portal); the chosen folder goes to pick-result.js
+pick_url() {
+    local url=$1 tok start="" dir
+    RES_FILE=pick-result.js RES_VAR=ALGDM_PICK_RESULT FAIL_TITLE="Folder not chosen"
+    tok=${url#algdm://pick-dir?t=}; tok=${tok%%&*}
+    [[ $tok == "$(link_token)" ]] || die "link token mismatch"
+    [[ $url =~ ^algdm://pick-dir\?t=[^\&]*\&r=([A-Za-z0-9]{1,32}) ]] && CUT_RID=${BASH_REMATCH[1]}
+    [[ $url =~ \&d=([A-Za-z0-9_-]{1,5500})$ ]] && start=${BASH_REMATCH[1]}
+    cut_result running
+    if ! dir=$(python3 -I - "$start" "$(xdg-user-dir VIDEOS 2>/dev/null || echo "$HOME/Videos")" <<'PYEOF'
+import os
+def dest_ok(p):  # an existing, writable folder in the home folder or on a mounted drive
+    p, user = os.path.realpath(p), os.environ.get('USER', '')
+    roots = [os.path.realpath(os.environ.get('HOME', '/nonexistent'))] + [f'/run/media/{user}', f'/media/{user}']
+    return any(p == r or p.startswith(r + '/') for r in roots) and os.path.isdir(p) and os.access(p, os.W_OK | os.X_OK)
+import base64, sys
+import gi
+gi.require_version('Gio', '2.0')
+from gi.repository import Gio, GLib
+start, videos = sys.argv[1:]
+try:
+    start = base64.urlsafe_b64decode(start + '=' * (-len(start) % 4)).decode() if start else videos
+except Exception:
+    start = videos
+if not dest_ok(start):
+    start = videos
+bus = Gio.bus_get_sync(Gio.BusType.SESSION)
+token = f'algdm{os.getpid()}'
+handle = f"/org/freedesktop/portal/desktop/request/{bus.get_unique_name()[1:].replace('.', '_')}/{token}"
+loop, got = GLib.MainLoop(), {}
+def answer(conn, sender, path, iface, signal, params):
+    code, results = params.unpack()
+    got.update(code=code, uris=results.get('uris', []))
+    loop.quit()
+bus.signal_subscribe('org.freedesktop.portal.Desktop', 'org.freedesktop.portal.Request', 'Response', handle,
+                     None, Gio.DBusSignalFlags.NONE, answer)
+opts = {'handle_token': GLib.Variant('s', token), 'directory': GLib.Variant('b', True), 'modal': GLib.Variant('b', True),
+        'accept_label': GLib.Variant('s', 'Save here')}
+if os.path.isdir(start):
+    opts['current_folder'] = GLib.Variant('ay', start.encode() + b'\0')
+bus.call_sync('org.freedesktop.portal.Desktop', '/org/freedesktop/portal/desktop', 'org.freedesktop.portal.FileChooser',
+              'OpenFile', GLib.Variant('(ssa{sv})', ('', 'Save loop videos and frames to', opts)),
+              GLib.VariantType('(o)'), Gio.DBusCallFlags.NONE, -1, None)
+GLib.timeout_add_seconds(1800, loop.quit)
+loop.run()
+if got.get('code') != 0 or not got.get('uris'):
+    sys.exit(3)  # cancelled
+path = Gio.File.new_for_uri(got['uris'][0]).get_path() or ''
+if not dest_ok(path):
+    print('ERR:Choose a folder you can write to, in your home folder or on a mounted drive.')
+    sys.exit()
+print(os.path.realpath(path))
+PYEOF
+    ); then
+        cut_result cancel
+        return 0
+    fi
+    [[ $dir != ERR:* ]] || cut_fail "${dir#ERR:}"
+    cut_result done "" "" "" "$dir/"
+    echo "$dir"
+}
+
+# algdm://cut?t=<token>[&r=<request id>]&c=<base64url JSON {file, start, end, loop, q, r, size, mtime, dest}>
+# -> algdm-cut as the user, one job at a time; algdm://cut-cancel?t=<token> stops it
+cut_url() {
+    local url=$1 tok
+    tok=${url#algdm://cut?t=}; tok=${tok%%&*}
+    if [[ $tok != "$(link_token)" ]]; then
+        notify "Video not made" "This request did not come from your Login Screen Designer. Open the designer with “algdm design” and try again."
+        die "link token mismatch"
+    fi
+    [[ $url =~ ^algdm://cut\?t=[^\&]*\&r=([A-Za-z0-9]{1,32})\&c= ]] && CUT_RID=${BASH_REMATCH[1]}
+    local cut=$SRC_DIR/algdm-cut; [[ -x $cut ]] || cut=$CUT_BIN  # same version as this algdm
+    [[ -x $cut ]] || cut_fail "The video tool (algdm-cut) is missing. Reinstall algdm: run “sudo ./install.sh” in its source folder."
+    local run=${XDG_RUNTIME_DIR:-/tmp} args=()
+    local log=$run/algdm-cut.log prog=$run/algdm-cut.progress pidf=$run/algdm-cut.pid stopf=$run/algdm-cut.cancel
+    mapfile -t args < <(cut_args cut "${url#*&c=}") || true
+    [[ ${args[0]:-} != ERR:* ]] || cut_fail "${args[0]#ERR:}"
+    (( ${#args[@]} >= 2 )) || cut_fail "The request from the designer was damaged. Reload the designer and try again."
+    # one job at a time (the lock is released when this process ends)
+    exec 9>"$run/algdm-cut.lock"
+    flock -n 9 || cut_fail "Another video is still being made. Wait for it, or cancel it in the Loop Video Editor."
+    rm -f "$prog" "$stopf"
+    # own process group (job control on for this start), so cancel stops ffmpeg too
+    set -m
+    ALGDM_CUT_PROGRESS=$prog "$cut" "${args[@]}" >"$log" 2>&1 &
+    local pid=$! line="" total="" out="" frame rc=0
+    set +m
+    echo "$pid" >"$pidf"
+    # the file is found and the settings are valid once encoding starts
+    while kill -0 "$pid" 2>/dev/null; do
+        line=$(grep -m1 '^algdm-cut: encoding ' "$log" 2>/dev/null) && break
+        sleep 0.2
+    done
+    if [[ -n $line ]]; then
+        total=${line#algdm-cut: encoding }; total=${total%% *}
+        out=${line#* frames to }
+    fi
+    while kill -0 "$pid" 2>/dev/null; do
+        frame=$(grep -o '^frame=[0-9]*' "$prog" 2>/dev/null | tail -1 | cut -d= -f2 || true)
+        cut_result running "" "$frame" "$total" "$out"
+        sleep 1
+    done
+    wait "$pid" || rc=$?
+    rm -f "$pidf"
+    if [[ -f $stopf ]]; then
+        rm -f "$stopf"
+        cut_result fail "cancelled. Nothing was saved."
+        exit 1
+    fi
+    if (( rc == 0 )); then
+        local res
+        res=$(grep -m1 '^Done: ' "$log"); out=${res#Done: }; out=${out%% – *}
+        cut_result done "" "$total" "$total" "$out"
+        echo "$res"
+    else
+        tail -5 "$log" >&2
+        cut_fail "$(grep 'algdm-cut:\|Error' "$log" | grep -v '^algdm-cut: encoding ' | tail -1 | sed 's/^algdm-cut: //')"
+    fi
+}
+
+# algdm://cut-cancel?t=<token>: stop the running Loop Video Editor job (algdm-cut and its ffmpeg)
+cut_cancel() {
+    local tok=${1#algdm://cut-cancel?t=} run=${XDG_RUNTIME_DIR:-/tmp} pid
+    [[ ${tok%%&*} == "$(link_token)" ]] || die "link token mismatch"
+    pid=$(cat "$run/algdm-cut.pid" 2>/dev/null) || { echo "No video is being made."; return 0; }
+    [[ $pid =~ ^[0-9]+$ ]] || return 0
+    touch "$run/algdm-cut.cancel"
+    kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
+}
+
+# algdm://backup?t=<token>&c=<base64url JSON {algdmThemes: [design]}> -> the deleted design is never lost:
+# <name>-<date>.json.old in ~/.local/share/algdm/deleted-designs (rename to .json to import it again)
+backup_url() {
+    local url=$1 tok dir
+    tok=${url#algdm://backup?t=}; tok=${tok%%&*}
+    [[ $tok == "$(link_token)" ]] || die "link token mismatch"
+    dir=${XDG_DATA_HOME:-$HOME/.local/share}/algdm/deleted-designs
+    mkdir -p "$dir"
+    python3 -I - "${url#*&c=}" "$dir" <<'PYEOF'
+import base64, json, re, sys, time
+c, d = sys.argv[1:]
+data = json.loads(base64.urlsafe_b64decode(c + '=' * (-len(c) % 4)))
+name = data['algdmThemes'][0]['name']
+safe = re.sub(r'[^\w .()-]+', '_', str(name)).strip(' .') or 'design'
+out = f"{d}/{safe[:80]}-{time.strftime('%Y-%m-%d_%H-%M-%S')}.json.old"
+with open(out, 'x') as f:
+    json.dump(data, f, ensure_ascii=False, indent=2)
+print(out)
+PYEOF
+}
+
+# Developer mode: saving the built-in designs from the designer. Only in the author's own checkout: it needs
+# .algdm-dev in the source folder (git-ignored, so never in the published package) and a source the user owns
+# (install.sh's copy is root-owned)
+dev_mode() { [[ -f $SRC_DIR/.algdm-dev && -O $SRC_DIR/preview/index.html && -w $SRC_DIR/preview/index.html ]]; }
+
+# algdm://builtin?t=<token>&r=<request id>&c=<base64url JSON {id, login, lock}> (developer mode): rewrites that
+# design's login and lock lines in BUILTIN_DEFS (preview/index.html); the outcome goes to builtin-result.js
+builtin_url() {
+    local url=$1 tok msg
+    RES_FILE=builtin-result.js RES_VAR=ALGDM_BUILTIN_RESULT FAIL_TITLE="Built-in design not saved"
+    tok=${url#*\?t=}; tok=${tok%%&*}
+    [[ $tok == "$(link_token)" ]] || die "link token mismatch"
+    [[ $url =~ ^algdm://builtin\?t=[^\&]*\&r=([A-Za-z0-9]{1,32})\&c= ]] && CUT_RID=${BASH_REMATCH[1]}
+    dev_mode || cut_fail "built-in designs can only be edited in the developer's own copy"
+    msg=$(python3 -I - "${url#*&c=}" "$SRC_DIR/preview/index.html" 2>&1 <<'PYEOF'
+import base64, json, os, re, sys
+c, path = sys.argv[1:]
+d = json.loads(base64.urlsafe_b64decode(c + '=' * (-len(c) % 4)))
+did = d.get('id')
+if not isinstance(did, str) or not re.fullmatch(r'[a-z0-9-]{1,40}', did):
+    sys.exit('bad design id')
+for m in ('login', 'lock'):
+    x = d.get(m)
+    if not (isinstance(x, dict) and set(x) == {'layout', 'style'} and all(isinstance(v, dict) for v in x.values())):
+        sys.exit(f'bad {m} settings')
+src = open(path, encoding='utf-8').read()
+lines = src.split('\n')
+head = next((i for i, l in enumerate(lines) if l.startswith('  {"id": ' + json.dumps(did) + ',')), None)
+if head is None:
+    sys.exit(f'built-in design not found: {did}')
+dec = json.JSONDecoder()
+for n, m in ((head + 1, 'login'), (head + 2, 'lock')):
+    pre = f'   "{m}": '
+    if not lines[n].startswith(pre):
+        sys.exit(f'unexpected BUILTIN_DEFS layout at line {n + 1}')
+    _, end = dec.raw_decode(lines[n], len(pre))
+    lines[n] = pre + json.dumps(d[m], ensure_ascii=False) + lines[n][end:]
+out = '\n'.join(lines)
+i = out.index('const BUILTIN_DEFS = ') + len('const BUILTIN_DEFS = ')
+defs = json.loads(out[i:out.index('\n];', i) + 2])  # still strict JSON (algdm preset reads it)
+if next(x for x in defs if x['id'] == did)['login'] != d['login']:
+    sys.exit('the result did not read back')
+with open(path + '.tmp', 'w', encoding='utf-8') as f:
+    f.write(out)
+os.chmod(path + '.tmp', os.stat(path).st_mode & 0o777)
+os.replace(path + '.tmp', path)
+print('saved')
+PYEOF
+    ) || cut_fail "${msg##*$'\n'}"
+    cut_result done "$msg"
+}
+
+# A design with its own videos and images as one file: <name>.algdm.zip = design.json ({algdmThemes: [design]})
+# + media/<file name>. Both run as the user; the outcome goes to export-result.js / import-result.js.
+# algdm://export?t=<token>&r=<request id>&c=<base64url JSON {design, files: [name], sizes: {name: bytes}, paths: {name: path}}>
+#   -> the files are looked up like Apply's (known path, home folder, installed backgrounds), the zip goes to Downloads
+# algdm://import?t=<token>&r=<request id>&c=<base64url JSON {file, size, mtime}>
+#   -> the zip the designer opened (found by name in the home folder); its media go to Videos/algdm and
+#      Pictures/algdm, unless the same file is already there; a taken name with other content gets a new name.
+#      The result gives the designs and {name in the zip: file now used}
+xfer_url() {
+    local url=$1 kind tok
+    kind=${url#algdm://}; kind=${kind%%\?*}
+    RES_FILE=$kind-result.js RES_VAR=ALGDM_${kind^^}_RESULT FAIL_TITLE="Design not ${kind}ed"
+    tok=${url#*\?t=}; tok=${tok%%&*}
+    [[ $tok == "$(link_token)" ]] || { notify "$FAIL_TITLE" "This request did not come from your Login Screen Designer. Open the designer with “algdm design” and try again."; die "link token mismatch"; }
+    [[ $url =~ ^algdm://[a-z]+\?t=[^\&]*\&r=([A-Za-z0-9]{1,32})\&c= ]] && CUT_RID=${BASH_REMATCH[1]}
+    cut_result running
+    local out
+    out=$(python3 -I - "$kind" "${url#*&c=}" "$VIDEOS" "$IMAGES" \
+        "$(xdg-user-dir DOWNLOAD 2>/dev/null || echo "$HOME/Downloads")" \
+        "$(xdg-user-dir VIDEOS 2>/dev/null || echo "$HOME/Videos")" \
+        "$(xdg-user-dir PICTURES 2>/dev/null || echo "$HOME/Pictures")" 2>&1 <<'PYEOF'
+import base64, filecmp, json, os, re, shutil, sys, zipfile
+kind, c, sys_videos, sys_images, downloads, videos, pictures = sys.argv[1:]
+home = os.path.realpath(os.environ.get('HOME', '/nonexistent'))
+IMAGE_EXT = ('.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.tif', '.tiff', '.svg')
+def fail(msg):
+    print('ERR:' + msg); sys.exit()
+def name_ok(f):
+    return isinstance(f, str) and 0 < len(f) <= 255 and not any(ch in f for ch in '/\\') and f.isprintable() and not f.startswith(('.', '-'))
+def in_home(name):  # same search as find_media: 6 levels, no hidden folders
+    hits, base = [], home.count(os.sep)
+    for d, dirs, files in os.walk(home):
+        dirs[:] = [x for x in dirs if not x.startswith('.')] if d.count(os.sep) - base < 5 else []
+        if name in files and os.path.isfile(os.path.join(d, name)):
+            hits.append(os.path.join(d, name))
+    return hits
+def in_roots(p):  # the home folder or a mounted drive
+    user, p = os.environ.get('USER', ''), os.path.realpath(p)
+    return any(p.startswith(r + '/') for r in (home, f'/run/media/{user}', f'/media/{user}'))
+def system(name):
+    return [p for p in (os.path.join(sys_videos, name), os.path.join(sys_images, name)) if os.path.isfile(p)]
+def unique(path):
+    stem, ext = os.path.splitext(path)
+    i = 2
+    while os.path.exists(path):
+        path = f'{stem} ({i}){ext}'; i += 1
+    return path
+def shown(p):
+    return '~' + p[len(home):] if p.startswith(home + '/') else p
+if len(c) > 120000:
+    fail('The request was too long.')
+try:
+    d = json.loads(base64.urlsafe_b64decode(c + '=' * (-len(c) % 4)))
+    assert isinstance(d, dict)
+except Exception:
+    fail('The request from the designer was damaged. Reload the designer and try again.')
+
+if kind == 'export':
+    design, files, sizes = d.get('design'), d.get('files', []), d.get('sizes') or {}
+    if not isinstance(design, dict) or not isinstance(design.get('name'), str) or not isinstance(files, list) or len(files) > 12:
+        fail('The request from the designer was damaged. Reload the designer and try again.')
+    media = []
+    for f in files:
+        if not name_ok(f):
+            fail(f'Bad file name: {f!r}')
+        hint = (d.get('paths') or {}).get(f)
+        if isinstance(hint, str) and os.path.basename(hint) == f and in_roots(hint) and os.path.isfile(hint):
+            media.append((f, os.path.realpath(hint))); continue
+        hits = in_home(f)
+        size = sizes.get(f)
+        if len(hits) > 1 and isinstance(size, int):
+            hits = [h for h in hits if os.path.getsize(h) == size] or hits
+        if len(hits) > 1:
+            fail(f'Several files are named {f} in your home folder ({", ".join(shown(h) for h in hits[:3])}). Rename the ones not used by this design.')
+        hits = hits or system(f)
+        if not hits:
+            fail(f'{f} was not found in your home folder. Choose it again in the designer.')
+        media.append((f, hits[0]))
+    safe = re.sub(r'[^\w .()-]+', '_', design['name']).strip(' .') or 'design'
+    os.makedirs(downloads, exist_ok=True)
+    out = unique(os.path.join(downloads, f'{safe[:80]}.algdm.zip'))
+    tmp = out + '.part'
+    try:
+        with zipfile.ZipFile(tmp, 'w') as z:
+            z.writestr('design.json', json.dumps({'algdmThemes': [design]}, ensure_ascii=False, indent=2), zipfile.ZIP_DEFLATED)
+            for f, path in media:
+                z.write(path, 'media/' + f, zipfile.ZIP_STORED)  # videos and images are compressed already
+        os.replace(tmp, out)
+    except OSError as e:
+        if os.path.exists(tmp): os.remove(tmp)
+        fail(f'Could not write {shown(out)}: {e.strerror}.')
+    print(out)
+
+else:  # import
+    f = d.get('file')
+    if not name_ok(f) or not f.lower().endswith('.zip'):
+        fail('Choose an .algdm.zip file.')
+    hits = in_home(f)
+    if isinstance(d.get('size'), int):
+        hits = [h for h in hits if os.path.getsize(h) == d['size']]
+    if len(hits) > 1 and isinstance(d.get('mtime'), (int, float)):
+        hits = [h for h in hits if abs(os.path.getmtime(h) - d['mtime']) < 2] or hits
+    if not hits:
+        fail(f'{f} must be in your home folder (not in a hidden folder) for its videos and images to be saved.')
+    try:
+        z = zipfile.ZipFile(hits[0])
+        assert z.getinfo('design.json').file_size <= 16 << 20
+        designs = json.loads(z.read('design.json')).get('algdmThemes')
+        assert isinstance(designs, list) and designs
+        members = [m for m in z.infolist() if m.filename.startswith('media/') and not m.is_dir()]
+    except Exception:
+        fail(f'{f} is not an algdm design file.')
+    # a damaged or crafted archive must not fill the disk: bounded count and size, checked against free space,
+    # and the copy stops at the size the archive declares
+    total = sum(m.file_size for m in members)
+    if len(members) > 64 or total > 64 << 30:
+        fail(f'{f} holds too many or too large files for an algdm design file.')
+    free = min(shutil.disk_usage(p if os.path.isdir(p) else home).free for p in (pictures, videos))
+    if total > free - (1 << 30):
+        fail(f'Not enough free space for the videos and images in {f}.')
+    files = {}  # name in the zip -> the file the design uses now
+    for m in members:
+        name = m.filename[6:]
+        if not name_ok(name):
+            fail(f'Bad file name in {f}: {name!r}')
+        dest_dir = os.path.join(pictures if name.lower().endswith(IMAGE_EXT) else videos, 'algdm')
+        os.makedirs(dest_dir, exist_ok=True)
+        tmp = os.path.join(dest_dir, f'.{name}.part')
+        with z.open(m) as src, open(tmp, 'wb') as dst:
+            left = m.file_size
+            while chunk := src.read(min(1 << 20, left + 1)):
+                left -= len(chunk)
+                if left < 0:
+                    break
+                dst.write(chunk)
+        if left != 0:
+            os.remove(tmp)
+            fail(f'{f} is damaged: {name} is not the size it should be.')
+        # the same file already there (Apply finds it by name): keep that one
+        taken = in_home(name) + system(name)
+        same = [p for p in taken if os.path.getsize(p) == m.file_size and filecmp.cmp(p, tmp, shallow=False)]
+        if same:
+            os.remove(tmp); files[name] = same[0]; continue
+        out = os.path.join(dest_dir, name)
+        if taken:  # Apply needs one file per name: this one gets a free name (or the copy an earlier import made)
+            stem, ext = os.path.splitext(name)
+            i = 2
+            while taken := in_home(f'{stem} ({i}){ext}') + system(f'{stem} ({i}){ext}'):
+                same = [p for p in taken if os.path.getsize(p) == m.file_size and filecmp.cmp(p, tmp, shallow=False)]
+                if same: break
+                i += 1
+            out = same[0] if same else os.path.join(dest_dir, f'{stem} ({i}){ext}')
+        if same:
+            os.remove(tmp)
+        else:
+            os.replace(tmp, out)
+        files[name] = out
+    print(json.dumps({'designs': designs, 'files': files}, ensure_ascii=False))
+PYEOF
+    ) || cut_fail "$(tail -1 <<<"$out")"
+    [[ $out != ERR:* ]] || cut_fail "${out#ERR:}"
+    if [[ $kind == export ]]; then cut_result done "" "" "" "$out"; else cut_result done "$out"; fi
+    echo "$out"
+}
+
+cmd_url() {
+    local url=${1:-}
+    [[ $EUID -ne 0 || $url != algdm://@(cut|frame|pick-dir|backup|export|import|builtin)\?* ]] || die "run it as your own user"
+    if [[ $url == algdm://builtin\?t=*\&c=* ]]; then builtin_url "$url"; return; fi
+    if [[ $url == algdm://cut\?t=*\&c=* ]]; then cut_url "$url"; return; fi
+    if [[ $url == algdm://cut-cancel\?t=* ]]; then cut_cancel "$url"; return; fi
+    if [[ $url == algdm://frame\?t=*\&c=* ]]; then frame_url "$url"; return; fi
+    if [[ $url == algdm://pick-dir\?t=* ]]; then pick_url "$url"; return; fi
+    if [[ $url == algdm://power\?t=* ]]; then power_url "$url"; return; fi
+    if [[ $url == algdm://backup\?t=*\&c=* ]]; then backup_url "$url"; return; fi
+    if [[ $url == algdm://@(export|import)\?t=*\&c=* ]]; then xfer_url "$url"; return; fi
+    if [[ $url != algdm://apply\?t=*\&c=* ]]; then
+        notify "Design not applied" "The request from the designer was not recognised. Reload the designer (algdm design) and click Apply again. Nothing changed."
+        die "usage: algdm url 'algdm://apply?t=…&c=…'"
+    fi
+    [[ $EUID -ne 0 ]] || die "run it as your own user (it asks for the password itself)"
+    local tok=${url#algdm://apply?t=}; tok=${tok%%&*}
+    if [[ $tok != "$(link_token)" ]]; then
+        notify "Design not applied" "This request did not come from your Login Screen Designer. Open it with “algdm design” and click Apply there. Nothing changed."
+        die "link token mismatch"
+    fi
+    # optional request id (designer): the outcome goes to apply-result.js
+    [[ $url =~ ^algdm://apply\?t=[^\&]*\&r=([A-Za-z0-9]{1,32})\&c= ]] && APPLY_RID=${BASH_REMATCH[1]}
+    url=algdm://apply?c=${url#*&c=}
+    local dir=${XDG_RUNTIME_DIR:-/tmp} file log
+    file=$(mktemp "$dir/algdm-apply.XXXXXX")
+    log=$dir/algdm-apply.log
+    # shellcheck disable=SC2064
+    trap "rm -f '$file'" EXIT
+    if ! python3 -I - "${url#algdm://apply?c=}" "$file" "$VIDEOS" "$IMAGES" > "$file.names" 2>>"$log" <<'PYEOF'; then
+import base64, json, os, sys
+c, out, *media = sys.argv[1:]
+if len(c) > 120000:
+    sys.exit('algdm: link too long')
+try:
+    d = json.loads(base64.urlsafe_b64decode(c + '=' * (-len(c) % 4)))
+except Exception as e:
+    sys.exit(f'algdm: broken link ({e})')
+json.dump(d, open(out, 'w'))
+for scr, bg in (d.get('bg') or {}).items() if isinstance(d, dict) else ():
+  for key in ('file', 'eco'):  # background file; eco mode image (or 'off')
+    f = isinstance(bg, dict) and bg.get(key)
+    # absolute paths only for already installed backgrounds (a link can't reach into home)
+    if isinstance(f, str) and f.startswith('/') and not any(
+            os.path.realpath(f).startswith(m.rstrip('/') + '/') for m in media):
+        sys.exit(f'algdm: path not allowed in link: {f!r}')
+    if isinstance(f, str) and f not in ('default', 'off') and not f.startswith('/'):
+        # exact file name only: no directory, glob or control characters
+        if scr not in ('login', 'lock') or any(ch in f for ch in '/\\') or not f.isprintable() or f.startswith('.'):
+            sys.exit(f'algdm: bad file name in link: {f!r}')
+        print(f'{scr}\t{key}\t{f}')
+PYEOF
+        rm -f "$file.names"
+        apply_result 0 "the request was damaged. Reload the designer and try again."
+        exit 1
+    fi
+    local scr key name path
+    while IFS=$'\t' read -r scr key name; do
+        if ! path=$(find_media "$name" 2>"$file.err"); then
+            local why; why=$(tail -n 1 "$file.err"); cat "$file.err" >>"$log"; rm -f "$file.names" "$file.err"
+            # several files with this name: say so (choosing it again would not help)
+            if [[ $why == *"several files"* ]]; then
+                apply_result 0 "several files are named $name in your home folder; rename or move the others, then apply again."
+            else
+                apply_result 0 "background file not found in your home folder: $name. Choose it again."
+            fi
+            exit 1
+        fi
+        python3 -I - "$file" "$scr" "$key" "$path" <<'PYEOF'
+import json, sys
+p, scr, key, path = sys.argv[1:]
+d = json.load(open(p)); d['bg'][scr][key] = path
+json.dump(d, open(p, 'w'))
+PYEOF
+    done < "$file.names"
+    rm -f "$file.names" "$file.err"
+    local bin=$BIN; [[ -x $bin ]] || bin=$(realpath "$0")
+    if pkexec "$bin" apply "$file" >"$log" 2>&1; then
+        "$bin" design --no-open >/dev/null 2>&1 || true
+        # new fonts: the designer says so (changes show after logging out)
+        if grep -q '^New fonts: ' "$log"; then apply_result 1 relogin; else apply_result 1 "Applied."; fi
+    else
+        local rc=$?
+        if (( rc == 126 || rc == 127 )); then
+            apply_result 0 "the password dialog was closed. Nothing changed."
+        else
+            # last error line, without the "algdm: " prefix; every failure path leaves the old settings in place
+            local why; why=$(grep -v '^ *$' "$log" | tail -1 | sed 's/^algdm: //')
+            [[ $why == *restored* || $why == *"nothing changed"* ]] || why="$why. Nothing changed."
+            apply_result 0 "$why"
+        fi
+        exit 1
+    fi
+    cat "$log"
+}
+
+# algdm://power?t=<token>&r=<id>&v=on|off: the designer's switch -> pkexec algdm on|off,
+# the outcome goes to apply-result.js like Apply's
+power_url() {
+    [[ $EUID -ne 0 ]] || die "run it as your own user (it asks for the password itself)"
+    [[ $1 =~ ^algdm://power\?t=([^\&]*)\&r=([A-Za-z0-9]{1,32})\&v=(on|off)$ ]] || die "usage: algdm url 'algdm://power?t=…&r=…&v=on|off'"
+    [[ ${BASH_REMATCH[1]} == "$(link_token)" ]] || die "link token mismatch"
+    APPLY_RID=${BASH_REMATCH[2]}
+    local v=${BASH_REMATCH[3]} bin=$BIN log=${XDG_RUNTIME_DIR:-/tmp}/algdm-apply.log
+    [[ -x $bin ]] || bin=$(realpath "$0")
+    if pkexec "$bin" "$v" >"$log" 2>&1; then
+        "$bin" design --no-open >/dev/null 2>&1 || true
+        apply_result 1 "$v"
+    else
+        local rc=$?
+        if (( rc == 126 || rc == 127 )); then apply_result 0 "the password dialog was closed. Nothing changed."
+        else apply_result 0 "$(grep -v '^ *$' "$log" | tail -1 | sed 's/^algdm: //')"; fi
+        exit 1
+    fi
+}
+
+# desktop notification: only when the designer gets no answer (a link it did not make)
+notify() {
+    echo "$1: $2" >&2
+    command -v notify-send >/dev/null &&
+        notify-send -a "Login Screen Designer" -i algdm "$1" "$2" 2>/dev/null || true
+}
+
+cmd_diag() {
+    need_root diag
+    echo "== dconf (gdm system db) =="
+    strings /etc/dconf/db/gdm | grep -A1 enabled-extensions || echo "not set"
+    echo "== greeter user-db =="
+    local db=$GREETER_CONFIG/dconf/user
+    if [[ -f $db ]]; then strings "$db" | grep -i -A2 extension || echo "no extension keys"; else echo "missing ($db)"; fi
+    echo "== greeter log (current boot) =="
+    journalctl -b --no-pager -o cat _COMM=gnome-shell | grep -i -E 'algdm|extension|JS ERROR' | head -40
+    journalctl -b --no-pager -o cat _COMM=mpv | head -10
+}
+
+case ${1:-} in
+    install) shift; cmd_install "$@" ;;
+    uninstall) shift; cmd_uninstall "$@" ;;
+    launcher) shift; cmd_launcher "$@" ;;
+    preset) shift; cmd_preset "$@" ;;
+    theme) shift; cmd_theme "$@" ;;
+    video) shift; cmd_video "$@" ;;
+    image) shift; cmd_image "$@" ;;
+    eco) shift; cmd_eco "$@" ;;
+    font) shift; cmd_font "$@" ;;
+    layout) shift; cmd_layout "$@" ;;
+    hdr-peak) shift; cmd_hdr_peak "$@" ;;
+    on|off) cmd_power "$1" ;;
+    status) cmd_status ;;
+    diag) cmd_diag ;;
+    preview) shift; cmd_preview "$@" ;;
+    design|preview-html) shift; cmd_design "$@" ;;
+    apply) shift; cmd_apply "$@" ;;
+    url) shift; cmd_url "$@" ;;
+    *) sed -n "2,$(( $(grep -n '^# Changes show up' "$0" | head -1 | cut -d: -f1) - 1 ))p" "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+esac
