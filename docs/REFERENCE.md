@@ -519,7 +519,7 @@ Variables that `algdm preview` passes to the extension (tests only): `ALGDM_CONF
 
 ## Security model
 
-- The designer page has no privileges. It is served on `127.0.0.1` only, under a random token made at each server start; it serves the designer's own files and image and video files, nothing else. Every system change goes through `pkexec` and the polkit action `io.github.algdm.apply`, which always asks for the admin password.
+- The designer page has no privileges. It is served on `127.0.0.1` only, under a random token made at each server start; it serves the designer's own files and image and video files, nothing else. It answers only connections from your own user's programs (checked per connection in `/proc/net/tcp`), so another local user gets nothing even with the token. Every system change goes through `pkexec` and the polkit action `io.github.algdm.apply`, which always asks for the admin password.
 - `algdm://` links need the per-user token, so links on other web pages are rejected. The token is stored in files only you can read (`~/.config/algdm/token`, `fonts.js`).
 - An Apply link can't name arbitrary paths. Files from your home folder are read with your permissions (never as root through a symlink) and copied before use.
 - Everything is validated before anything is written, and a failed Apply restores the previous config.

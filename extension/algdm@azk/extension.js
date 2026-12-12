@@ -916,6 +916,9 @@ export default class AlgdmExtension extends Extension {
     // A click on the clock or the date opens GNOME's calendar, as the date in the top bar does. The menu
     // stays the top bar's (its manager, grab, content); only its arrow points at the theme's clock.
     _hookCalendar() {
+        // login screen only: GNOME has no calendar on the lock screen (its notifications and events are private)
+        if (this._lock || Main.sessionMode.isLocked)
+            return;
         const box = this._theme?.clockBox, menu = Main.panel?.statusArea?.dateMenu?.menu;
         if (!box || !menu?.open)
             return;
