@@ -10,6 +10,17 @@ I couldn't find a comprehensive login screen editor for GNOME that could also ad
 
 This is an early version, so you may still run into bugs. If something doesn't work, please open a bug report as described in [Getting help](#getting-help). Tested on Fedora 44 and 45 WS, Ubuntu 26.04 desktop, openSUSE Tumbleweed 20261210, but it should work on any GNOME DE system with GDM greeter.
 
+## Screenshots
+
+The five built-in designs, as they look on the login screen (each has a looping video background):
+
+<p><img src="docs/screenshots/river.jpg" alt="River login screen"><br><sub>River</sub></p>
+
+<table>
+<tr><td width="50%"><img src="docs/screenshots/waterfall.jpg" alt="Waterfall login screen"><br><sub>Waterfall</sub></td><td width="50%"><img src="docs/screenshots/zebras.jpg" alt="Zebras login screen"><br><sub>Zebras</sub></td></tr>
+<tr><td width="50%"><img src="docs/screenshots/rocky.jpg" alt="Rocky login screen"><br><sub>Rocky</sub></td><td width="50%"><img src="docs/screenshots/winter-forest.jpg" alt="Winter forest login screen"><br><sub>Winter forest</sub></td></tr>
+</table>
+
 ## Features
 
 - **Design your GNOME login and lock screen** in a visual editor in your browser, with a live preview.
