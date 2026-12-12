@@ -1152,6 +1152,15 @@ def sniff(b):
             'video/x-msvideo' if b[:4] == b'RIFF' and b[8:12] == b'AVI ' else
             'image/svg+xml' if b'<svg' in b.lstrip(b'\xef\xbb\xbf')[:1024].lower() else None)
 
+def peer_uid(cport):
+    # the user owning the connecting socket (127.0.0.1:<cport> -> our port): only our own user's
+    # programs get an answer, even if another user learnt the token
+    for line in open('/proc/net/tcp').read().splitlines()[1:]:
+        f = line.split()
+        if int(f[1].split(':')[1], 16) == cport and int(f[2].split(':')[1], 16) == port:
+            return int(f[7])
+    return None
+
 class H(BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.1'
     def log_message(self, *a): pass
@@ -1166,7 +1175,8 @@ class H(BaseHTTPRequestHandler):
         last = time.monotonic()
         path = urllib.parse.urlsplit(self.path).path
         tok, _, rest = path.lstrip('/').partition('/')
-        if self.headers.get('Host') not in HOSTS or not hmac.compare_digest(tok.encode(), token.encode()):
+        if peer_uid(self.client_address[1]) != os.getuid() or self.headers.get('Host') not in HOSTS \
+                or not hmac.compare_digest(tok.encode(), token.encode()):
             return self.fail(404)
         rest = urllib.parse.unquote(rest) or 'index.html'
         if rest == 'ping':
@@ -1327,7 +1337,9 @@ designer_serve() {
         '') ;;
         *) python3 -I -c 'import sys, urllib.request
 try: urllib.request.urlopen(sys.argv[1] + "quit", timeout=2)
-except Exception: pass' "$url" 2>/dev/null || true; sleep 0.3 ;;
+except Exception: pass' "$url" 2>/dev/null || true
+           # serve_forever notices the shutdown within 0.5 s: wait until the port is free
+           local i; for i in {1..30}; do [[ -n $(designer_ping "$url") ]] || break; sleep 0.1; done ;;
     esac
     url="http://127.0.0.1:$port/$(designer_token new)/"
     ALGDM_SERVE_TOKEN=$(designer_token) setsid python3 -I -c "$DESIGNER_SERVER" "$dir" "$port" "$sig" </dev/null >/dev/null 2>&1 &
