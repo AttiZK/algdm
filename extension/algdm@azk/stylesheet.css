@@ -1,0 +1,14 @@
+/* The stock focus ring is !important, so it must be disabled here;
+   all other styling is inline, scaled per monitor (themes.js). */
+.algdm .login-dialog-prompt-entry,
+.algdm .login-dialog-prompt-entry:hover,
+.algdm .login-dialog-prompt-entry:focus {
+  box-shadow: none !important;
+}
+
+.algdm StButton {
+  background-color: transparent;
+  border: none;
+  box-shadow: none;
+  padding: 0;
+}
