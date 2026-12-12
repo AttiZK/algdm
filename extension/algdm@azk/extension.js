@@ -671,21 +671,43 @@ export default class AlgdmExtension extends Extension {
             // back when the lock screen turns them off (Dash to Panel: tray icon size, button padding),
             // overwriting this one after the borrow: a foreign style becomes the one to restore, and
             // this one goes back on.
-            const styled = new Map(), want = new Map();
+            // Such an extension can also build on this style: Dash to Panel keeps the style it finds as the
+            // actor's own (_dtp_original_inline_style) and sets its own lines + that, so what it sets while
+            // this one is on would bring this one's sizes back to the top bar (tiny icons after unlocking
+            // on a small screen). Each of this one's styles in it is replaced by the style before the borrow.
+            const styled = new Map(), want = new Map(), first = new Map(), mine = new Map();
+            const unmix = (a, css) => {
+                if (!css)
+                    return css;
+                for (const m of mine.get(a) ?? []) {
+                    if (css.includes(m))
+                        return css.replace(m, first.get(a) ?? '').trim() || null;
+                }
+                return css;
+            };
             const setStyle = (a, css) => {
                 if (!styled.has(a)) {
+                    first.set(a, a.get_style());
                     styled.set(a, a.get_style());
+                    mine.set(a, new Set());
                     a.connectObject('notify::style', () => {
                         const w = want.get(a);
                         if (w === undefined || a.get_style() === w)
                             return;
-                        styled.set(a, a.get_style());
+                        styled.set(a, unmix(a, a.get_style()));
                         a.set_style(w);
                     }, this);
                 }
                 want.set(a, css);
+                mine.get(a).add(css);
                 a.set_style(css);
             };
+            // on return: the style to put back, and Dash to Panel's copy of the actor's own style
+            const restore = () => styled.forEach((css, a) => {
+                if (mine.get(a)?.has(a._dtp_original_inline_style))
+                    a._dtp_original_inline_style = first.get(a);
+                a.set_style(unmix(a, css));
+            });
             setStyle(ind, `color: ${spec.color}; font-size: ${u(14.5)}px; font-weight: bold; box-shadow: none; ` +
                 `-natural-hpadding: ${hpad}px; -minimum-hpadding: ${hpad}px; padding: 0; background-color: transparent;`);
             const restyle = () => setStyle(box, style(ind.hover));
@@ -765,6 +787,8 @@ export default class AlgdmExtension extends Extension {
                             watched.splice(watched.indexOf(a), 1);
                             styled.delete(a);
                             want.delete(a);
+                            first.delete(a);
+                            mine.delete(a);
                             lead.delete(a);
                             own.delete(a);
                         }, this);
@@ -793,7 +817,7 @@ export default class AlgdmExtension extends Extension {
                     GLib.source_remove(regapId);
                 regapId = 0;
             };
-            const entry = {ind, box, styled, own, watched, stop, spec, edge: u(3) / spec.scale};
+            const entry = {ind, box, styled, own, watched, stop, restore, spec, edge: u(3) / spec.scale};
             if (spec.free) {
                 const place = () => this._placeFreeIndicators();
                 box.connectObject('notify::width', place, 'notify::height', place, 'notify::visible', place, this);
@@ -908,7 +932,7 @@ export default class AlgdmExtension extends Extension {
         if (!this._borrowed?.length)
             return;
         let orphans = 0;
-        for (const {ind, box, styled, own, watched, stop} of this._borrowed) {
+        for (const {ind, box, styled, own, watched, stop, restore} of this._borrowed) {
             stop();
             watched.forEach(a => a.disconnectObject(this));
             styled.forEach((_css, a) => a.disconnectObject(this));
@@ -921,7 +945,7 @@ export default class AlgdmExtension extends Extension {
                 delete ind._syncMenuVisibility;
                 ind._syncMenuVisibility();
             }
-            styled.forEach((css, a) => a.set_style(css));
+            restore();
             own.forEach(([icon, file], a) => {
                 if (a.gicon === file)
                     a.gicon = icon;
