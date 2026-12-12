@@ -53,6 +53,9 @@ export const TEXT = {
 // whole layer px (icon sizes) are rounded in layer px, and the designer mirrors that too (lpx).
 let GRID = 1;
 export const snap = v => Math.round(v * GRID) / GRID;
+// GNOME's show-password icon in the field (1080p px): size, inset from the border, gap before the text
+// (preview/index.html PEEK: the same)
+const PEEK = {size: 16, inset: 12, gap: 8};
 const px = v => `${+snap(v).toFixed(4)}px`;
 // shadow offsets/blur: not rounded (St takes fractional px), so 0.5 px steps stay visible
 const spx = v => `${+v.toFixed(2)}px`;
@@ -107,7 +110,7 @@ const LAYOUTS = {
     'river': {
         clockPosX: 8.3, clockPosY: 13.9, clockSize: 104, dateSize: 14, clockLine: 1.25, dateLine: 1.3, clockGap: 2, dateX: 0, dateY: 50,
         userPosX: 8.3, userPosY: 53.8, boxW: 380, labelSize: 10, labelGap: 4, nameSize: 40, nameGap: 40,
-        entryH: 50, entrySize: 22, placeholderSize: 12, charSpacing: 10, pwOffsetY: 0, submitSize: 11, submitSpacing: 3, entryPadL: 15, entryPadR: 15, entryRadius: 16, entryBorder: 1, msgGap: 12, msgSize: 13,
+        entryH: 50, entrySize: 22, placeholderSize: 12, charSpacing: 10, pwOffsetY: 0, submitSize: 11, submitSpacing: 3, entryPadL: 15, entryPadR: 36, entryRadius: 16, entryBorder: 1, msgGap: 12, msgSize: 13,
         barPosX: 8.3, barPosY: 84.3, gearSize: 20, barSize: 14, notListedGap: 16,
         overlayOpacity: 0, ...OVERLAY_LAYOUT,
         ...AVATAR_LAYOUT, ...INDICATOR_LAYOUT,
@@ -599,6 +602,17 @@ class ThemeBase {
         return sh ? this.cursorGap() + sh[0] : 0;
     }
 
+    // the same behind the placeholder: no character gap before the cursor (as the designer)
+    hintReserve() {
+        const sh = this.cursorShape();
+        return sh ? sh[0] + Math.max(0, this.cursorGap() - this.L.charSpacing * this.s) : 0;
+    }
+
+    // right inset kept free after the text: typed text or placeholder
+    textReserve() {
+        return this._typed ? this.cursorReserve() : this.hintReserve();
+    }
+
     makeCursor(color) {
         const shape = this.cursorShape();
         if (!shape)
@@ -727,9 +741,28 @@ class ThemeBase {
         return this.L.entryPadL * this.s;
     }
 
-    // inner right padding; the submit button sits there
+    // inner right padding (the text stops there); at least the room of GNOME's show-password icon
     padR() {
-        return this.L.entryPadR * this.s;
+        const pk = this.peekSpec();
+        return Math.max(this.L.entryPadR * this.s, pk ? pk.need : 0);
+    }
+
+    // GNOME's show-password icon at the field's right end (this.peek: set by the extension while it
+    // shows): size, inset from the border, room it needs (inset + icon + gap before the text); null when off
+    peekSpec() {
+        return this.peek ? this.peekBox() : null;
+    }
+
+    // the icon's place, also while it is off (the sign-in spinner takes it)
+    peekBox() {
+        const s = this.s, size = snap(PEEK.size * s), inset = snap(PEEK.inset * s);
+        return {size, inset, need: inset + size + snap(PEEK.gap * s)};
+    }
+
+    // the icon's style (its color follows the typed characters')
+    peekStyle() {
+        const pk = this.peekSpec();
+        return pk ? `icon-size: ${px(pk.size)}; width: ${px(pk.size)}; height: ${px(pk.size)}; padding: 0; margin: 0; color: ${this.col('password')};` : null;
     }
 
     // field border width (padding starts inside it)
@@ -744,14 +777,15 @@ class ThemeBase {
 
     // textW: width of the typed text (typed) or of the placeholder; true if the padding changed
     centerEntry(textW, typed) {
-        const min = this.basePadL(), align = this.entryAlign();
+        const min = this.basePadL(), align = this.entryAlign(), was = this._typed;
+        this._typed = typed;
         let l = min;
         if (align !== 'left') {
-            const fw = this.promptRect().w - 2 * this.entryBorder(), max = fw - this._submitReserve() - this.cursorReserve() - textW;
+            const fw = this.promptRect().w - 2 * this.entryBorder(), max = fw - this._submitReserve() - this.textReserve() - textW;
             const cur = typed ? this.cursorReserve() : 0;  // text + cursor centered together
             l = snap(Math.max(min, align === 'right' ? max : Math.min((fw - textW - cur) / 2, max)));
         }
-        if (l === this.entryPadL())
+        if (l === this.entryPadL() && typed === was)
             return false;
         this._padL = l;
         return true;
@@ -1104,6 +1138,7 @@ class RiverTheme extends ThemeBase {
         this.date.visible = this.st.dateOn;
         clockBox.visible = this.st.clockOn || this.st.dateOn;
         ui.add_child(clockBox);
+        this.clockBox = clockBox;  // a click opens GNOME's calendar (extension.js _hookCalendar)
         this.clock.x_align = this.date.x_align = this.actorAlign(ac);
         if (side) this.clock.y_align = this.date.y_align = Clutter.ActorAlign.CENTER;
 
@@ -1290,11 +1325,15 @@ class RiverTheme extends ThemeBase {
         return {x: this.left, y: this.entryTop, w: this.boxW};
     }
 
-    entryStyle() {
-        const s = this.s;
+    // peek: the style of the entry showing the show-password icon (it sits inside the right padding:
+    // the padding ends at the icon, the spacing fills the rest, so the text stops at the same place)
+    entryStyle(peek = false) {
+        const s = this.s, pk = peek ? this.peekSpec() : null;
         const border = this.col(this.focused ? 'lineFocus' : 'line'), bw = this.entryBorder();
+        const right = this._submitReserve() + this.textReserve();
+        const padRight = pk ? `${px(pk.inset + bw)}; spacing: ${px(right - pk.inset - pk.size)}` : px(right + bw);
         return `${this.f(this.L.entrySize, '', 'placeholder')} height: ${px(this.entryH)}; min-height: ${px(this.entryH)};` +
-            ` padding: 0 ${px(this._submitReserve() + this.cursorReserve() + bw)} 0 ${px(this.entryPadL() + bw)}; margin: 0;` +
+            ` padding: 0 0 0 ${px(this.entryPadL() + bw)}; padding-right: ${padRight}; margin: 0;` +
             // the border is an inset shadow (St rounds border widths to whole layer px; a shadow's spread is
             // exact): the padding starts inside it, as inside a border
             ` background-color: ${this.col('field')}; border: 0; box-shadow: ${bw ? `inset 0 0 0 ${bw}px ${border}` : 'none'}; border-radius: ${px(this.entryH / 2 * (this.L.entryRadius ?? 16) / 100)};` +
@@ -1304,7 +1343,7 @@ class RiverTheme extends ThemeBase {
 
     hint() {
         const size = this.L.placeholderSize ?? 12;  // letter spacing stays a third of the size (4 px at 12 px)
-        return {text: TEXT.password().toUpperCase(), style: this.f(size, `color: ${this.col('placeholder')}; ${this.sh('placeholder')} letter-spacing: ${this.ls(size / 3 * this.s)};`, 'placeholder')};
+        return {text: TEXT.password().toUpperCase(), style: this.f(size, `color: ${this.col('placeholder')}; ${this.sh('placeholder')} letter-spacing: ${this.ls(size / 3 * this.s)}; padding: 0; margin: 0;`, 'placeholder')};
     }
 
     messageStyle() {

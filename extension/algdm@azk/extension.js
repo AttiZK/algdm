@@ -15,6 +15,8 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import {getInputSourceManager} from 'resource:///org/gnome/shell/ui/status/keyboard.js';
 import * as SystemActions from 'resource:///org/gnome/shell/misc/systemActions.js';
 import * as ScreenShield from 'resource:///org/gnome/shell/ui/screenShield.js';
+import * as Animation from 'resource:///org/gnome/shell/ui/animation.js';
+import {AuthPromptStatus} from 'resource:///org/gnome/shell/gdm/authPrompt.js';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 
 import {VideoBackground} from './video.js';
@@ -562,6 +564,7 @@ export default class AlgdmExtension extends Extension {
         });
         this._theme.build();
         this._borrowIndicators();
+        this._hookCalendar();
 
         this._bgContainers = containers;
         this._video?.setContainers(containers);
@@ -648,7 +651,19 @@ export default class AlgdmExtension extends Extension {
             // The border is an inset shadow: St rounds border widths to whole layer px (2 device px at 150 %),
             // a shadow's spread is exact, so 0.5 px steps show. It takes no room: the padding makes the room
             // a border would, so the outer size is the designer's (St's height is the content box's).
-            const style = hover => `height: ${u(26 + 2 * spec.padY)}px; padding: 0 ${u(spec.padX) + bw}px; border-radius: ${u((13 + spec.padY) * (spec.radius ?? 100) / 100)}px; ` +
+            // The side padding is the button's own (-natural-hpadding, which ButtonBox does add to its width), not
+            // the container's: the button then fills the whole box and a click on the padding opens the menu too,
+            // as in GNOME's top bar. Same outer size as a container padding: St rounds a CSS padding (13.5 → 14
+            // at 150 %) but not this length, so it takes the padding St makes of the value.
+            const stPadding = v => {
+                const was = box.get_style();
+                box.set_style(`padding: 0 ${v}px;`);
+                const p = box.get_theme_node().get_padding(St.Side.LEFT);
+                box.set_style(was);
+                return p / (St.ThemeContext.get_for_stage(global.stage).scale_factor || 1);
+            };
+            const hpad = stPadding(u(spec.padX) + bw);
+            const style = hover => `height: ${u(26 + 2 * spec.padY)}px; padding: 0; border-radius: ${u((13 + spec.padY) * (spec.radius ?? 100) / 100)}px; ` +
                 `border: 0; box-shadow: ${bw ? `inset 0 0 0 ${bw}px ${spec.line}` : 'none'}; ` +
                 `background-color: ${hover || ind.menu?.isOpen ? bgHover : bgRest};`;
             // every actor restyled here, with its own style, to restore exactly that on return.
@@ -672,7 +687,7 @@ export default class AlgdmExtension extends Extension {
                 a.set_style(css);
             };
             setStyle(ind, `color: ${spec.color}; font-size: ${u(14.5)}px; font-weight: bold; box-shadow: none; ` +
-                '-natural-hpadding: 0; -minimum-hpadding: 0; padding: 0; background-color: transparent;');
+                `-natural-hpadding: ${hpad}px; -minimum-hpadding: ${hpad}px; padding: 0; background-color: transparent;`);
             const restyle = () => setStyle(box, style(ind.hover));
             // Icons get GNOME's size here: outside the top bar its stylesheet does not reach them and an
             // St.Icon falls back to 48 px. The system menu fills its row asynchronously (network, sound,
@@ -815,6 +830,38 @@ export default class AlgdmExtension extends Extension {
         log(`top bar buttons (display scale ${this._scale ?? 1}): ${this._borrowed.map(b => `${b.spec.id}${b.spec.free ? ` @${b.spec.posX}%/${b.spec.posY}%` : ''}`).join(', ') || 'none'}`);
     }
 
+    // A click on the clock or the date opens GNOME's calendar, as the date in the top bar does. The menu
+    // stays the top bar's (its manager, grab, content); only its arrow points at the theme's clock.
+    _hookCalendar() {
+        const box = this._theme?.clockBox, menu = Main.panel?.statusArea?.dateMenu?.menu;
+        if (!box || !menu?.open)
+            return;
+        box.reactive = true;
+        const click = new Clutter.ClickGesture({recognize_on_press: true});
+        click.connect('recognize', () => {
+            if (menu.isOpen) {
+                menu.close();
+                return;
+            }
+            // open() points the arrow at sourceActor; put the top bar's own back right after
+            const own = menu.sourceActor;
+            menu.sourceActor = box;
+            try {
+                menu.open();
+            } finally {
+                menu.sourceActor = own;
+            }
+            this._calendarOpen = menu.isOpen;
+        });
+        box.add_action(click);
+    }
+
+    _closeCalendar() {
+        if (this._calendarOpen)
+            Main.panel?.statusArea?.dateMenu?.menu?.close({animate: false});
+        this._calendarOpen = false;
+    }
+
     // buttons without their own position: a right-aligned row at the top, as GNOME's top bar
     _placeAutoIndicators() {
         const row = this._autoIndicators ?? [];
@@ -902,6 +949,8 @@ export default class AlgdmExtension extends Extension {
     }
 
     _destroyLayers() {
+        this._hideSignIn();
+        this._closeCalendar();
         this._returnIndicators();
         this._stopCursorSync();
         this._video?.setContainers([]);
@@ -951,6 +1000,9 @@ export default class AlgdmExtension extends Extension {
             b.y2 = b.y1 + snap(natH);
             return b;
         };
+        // GNOME 51+ re-aligns the centered box vertically (getYAlignmentOffset): keep the theme's place
+        if (Object.getPrototypeOf(dialog)._getAuthPromptAllocation)
+            dialog._getAuthPromptAllocation = box => dialog._getCenterActorAllocation(box, ap);
 
         this._bindPrompt(ap);
         this._watchFocus();
@@ -964,10 +1016,14 @@ export default class AlgdmExtension extends Extension {
             this._autoSelectUser();
 
         const smb = dialog._sessionMenuButton;
-        smb.setActiveSession = id => {
-            Object.getPrototypeOf(smb).setActiveSession.call(smb, id);
-            this._updateSessionName();
-        };
+        if (smb) {
+            smb.setActiveSession = id => {
+                Object.getPrototypeOf(smb).setActiveSession.call(smb, id);
+                this._updateSessionName();
+            };
+        }
+        // GNOME 51+: the sessions are a section of the login options menu
+        dialog._authMenuButton?.connectObject('active-item-changed', () => this._updateSessionName(), this);
         this._updateSessionName();
 
         Main.layoutManager.connectObject('monitors-changed', () => this._rebuild(), this);
@@ -996,6 +1052,7 @@ export default class AlgdmExtension extends Extension {
             if (this._ap === ap)
                 this._unbindPrompt(true);
         }, this);
+        ap.connectObject('notify::verification-status', () => this._syncSignIn(), this);
 
         // AuthPrompt inner layout (on lock the parent _stack is scaled)
         if (!this._lock)
@@ -1007,6 +1064,13 @@ export default class AlgdmExtension extends Extension {
         ap._mainBox.set_style('spacing: 0;');
         ap.cancelButton.set_style('width: 0; min-width: 0; padding: 0; margin: 0;');
         ap.cancelButton.opacity = 0;
+        // GNOME 51+: the entry sits in an area with a left margin (room for the cancel button), as tall as the row
+        const area = this._entryArea();
+        if (area) {
+            area.set_style('margin: 0; padding: 0;');
+            this._areaYAlign ??= area.y_align;
+            area.y_align = Clutter.ActorAlign.START;
+        }
         for (const child of ap._inputWell.get_children()) {
             if (child instanceof St.Label && child !== ap._message && !child.text)
                 child.set_height(0);  // caps-lock placeholder
@@ -1018,7 +1082,6 @@ export default class AlgdmExtension extends Extension {
         ap._message.x_align = this._theme.actorAlign(this._theme.messageAlign());
 
         this._entries = [ap._passwordEntry, ap._textEntry];
-        ap._passwordEntry.show_peek_icon = false;
         ap._passwordEntry.clutter_text.password_char = this._theme.passwordChar.codePointAt(0);
         this._styleEntries();
         for (const entry of this._entries) {
@@ -1035,6 +1098,17 @@ export default class AlgdmExtension extends Extension {
                 this);
         }
         ap.connectObject('notify::mapped', () => this._queueFocus(), this);
+        // the show-password icon: on/off (lockdown setting), and revealing changes the text's width;
+        // hiding again puts back St's own password character
+        ap._passwordEntry.connectObject(
+            'notify::show-peek-icon', () => this._centerEntry(),
+            'notify::password-visible', () => {
+                const pe = ap._passwordEntry;
+                if (!pe.password_visible)
+                    pe.clutter_text.password_char = this._theme.passwordChar.codePointAt(0);
+                this._centerEntry();
+                this._updateCursorSync();
+            }, this);
 
         ap.setQuestion = question => {
             Object.getPrototypeOf(ap).setQuestion.call(ap, question);
@@ -1053,11 +1127,74 @@ export default class AlgdmExtension extends Extension {
         this._syncTheme();
     }
 
+    // Signed in: a spinner in the show-password icon's place while the session starts (GNOME's own spins
+    // in the hidden button well, also during checking; this one only after success). GNOME fades the
+    // prompt out, so the field stays as a clone in the theme layer, with the spinner over the icon's place.
+    _syncSignIn() {
+        const ap = this._ap;
+        if (ap?.verificationStatus !== AuthPromptStatus.VERIFICATION_SUCCEEDED) {
+            this._hideSignIn();
+            return;
+        }
+        if (this._signIn || !this._ui || !this._theme || !ap._entry?.mapped)
+            return;
+        const ui = this._ui, entry = ap._entry;
+        // a stage rect in theme-layer coordinates
+        const rect = a => {
+            const r = a.get_transformed_extents();
+            const [, x1, y1] = ui.transform_stage_point(r.origin.x, r.origin.y);
+            const [, x2, y2] = ui.transform_stage_point(r.origin.x + r.size.width, r.origin.y + r.size.height);
+            return {x: x1, y: y1, w: x2 - x1, h: y2 - y1};
+        };
+        const er = rect(entry);
+        const peek = entry === ap._passwordEntry ? entry.get_secondary_icon?.() : null;
+        let sr;
+        if (peek?.visible && peek.mapped) {
+            sr = rect(peek);
+        } else {
+            const {size, inset} = this._theme.peekBox();
+            sr = {x: er.x + er.w - inset - size, y: er.y + (er.h - size) / 2, w: size, h: size};
+        }
+        const field = new Clutter.Clone({source: entry, x: er.x, y: er.y, width: er.w, height: er.h});
+        let spinner;
+        const color = this._theme.col('password');
+        if (St.SpinnerContent) {
+            spinner = new St.Widget({style: `color: ${color};`});
+            spinner.set_content(new St.SpinnerContent());
+        } else {
+            spinner = new Animation.Spinner(16);
+            spinner.set_style(`color: ${color};`);
+            spinner.play();
+            spinner.connect('notify::mapped', () => spinner.set_size(snap(sr.w), snap(sr.w)));
+        }
+        spinner.set_position(snap(sr.x), snap(sr.y + (sr.h - sr.w) / 2));
+        spinner.set_size(snap(sr.w), snap(sr.w));
+        if (peek)
+            peek.opacity = 0;
+        ui.add_child(field);
+        ui.add_child(spinner);
+        this._signIn = {field, spinner, peek};
+    }
+
+    _hideSignIn() {
+        const s = this._signIn;
+        if (!s)
+            return;
+        this._signIn = null;
+        if (s.peek)
+            s.peek.opacity = 255;
+        s.field.destroy();
+        s.spinner.destroy();
+    }
+
     // destroyed: the AuthPrompt is gone, only drop references
     _unbindPrompt(destroyed = false) {
         const ap = this._ap;
         if (!ap)
             return;
+        if (destroyed && this._signIn)
+            this._signIn.peek = null;
+        this._hideSignIn();
         this._stopCursorSync();
         ap.disconnectObject(this);
         if (!destroyed) {
@@ -1066,13 +1203,18 @@ export default class AlgdmExtension extends Extension {
                 entry.clutter_text.disconnectObject(this);
                 entry.clutter_text.translation_y = 0;
                 entry.set_style(null);
+                entry.width = entry.height = -1;
             }
+            ap._passwordEntry.get_secondary_icon?.()?.set_style(null);
+            const area = this._entryArea();
+            if (area && this._areaYAlign !== undefined)
+                area.y_align = this._areaYAlign;
+            this._areaYAlign = undefined;
             delete ap.setQuestion;
             delete ap.setUser;
-            for (const a of [ap, ap._inputWell, ap._mainBox, ap.cancelButton, ap._message, ap._capsLockWarningLabel])
+            for (const a of [ap, ap._inputWell, ap._mainBox, ap.cancelButton, this._entryArea(), ap._message, ap._capsLockWarningLabel])
                 a?.set_style(null);
             ap.cancelButton.opacity = 255;
-            ap._passwordEntry.show_peek_icon = true;
             ap._passwordEntry.clutter_text.password_char = 0x25cf;
             ap._message.x_align = Clutter.ActorAlign.CENTER;
             ap.set_scale(1, 1);
@@ -1114,8 +1256,11 @@ export default class AlgdmExtension extends Extension {
                 dialog._stack.set_scale(1, 1);
             } else {
                 delete dialog._getCenterActorAllocation;
+                delete dialog._getAuthPromptAllocation;
                 delete dialog._showUserList;
-                delete dialog._sessionMenuButton.setActiveSession;
+                if (dialog._sessionMenuButton)
+                    delete dialog._sessionMenuButton.setActiveSession;
+                dialog._authMenuButton?.disconnectObject(this);
                 dialog._userSelectionBox.translation_x = 0;
             }
             this._hidden?.forEach(a => a?.show());
@@ -1139,14 +1284,22 @@ export default class AlgdmExtension extends Extension {
         this._group = null;
     }
 
+    // the entry's wrapper in the prompt row (GNOME 51+), if any
+    _entryArea() {
+        const ap = this._ap;
+        return ap?._entryArea ?? ap?._mainBox?.get_children().find(a => a.has_style_class_name?.('login-dialog-prompt-entry-area'));
+    }
+
     _styleEntries() {
         if (!this._theme)
             return;
-        const style = this._theme.entryStyle();
         const w = snap(this._theme.promptRect().w);  // fixed: the hint's width must not widen the field
+        const pwEntry = this._ap?._passwordEntry;
+        pwEntry?.get_secondary_icon?.()?.set_style(this._theme.peekStyle());
         for (const entry of this._entries ?? []) {
-            entry.set_style(style);
+            entry.set_style(this._theme.entryStyle(entry === pwEntry && !!this._theme.peek));
             entry.width = w;
+            entry.height = snap(this._theme.entryH);  // GNOME 51+ stretches it to the prompt row
         }
         // typed password characters: vertical offset (the cursor is placed without it, so it stays)
         if (this._ap?._passwordEntry)
@@ -1171,8 +1324,15 @@ export default class AlgdmExtension extends Extension {
         if (!entry || !this._theme)
             return;
         const ct = entry.clutter_text;
-        const w = ct.text.length ? ct.get_preferred_width(-1)[1] : entry.hint_actor?.get_preferred_width(-1)[1] ?? 0;
-        if (this._theme.centerEntry(w, ct.text.length > 0))
+        // GNOME's show-password icon: shown on the password entry unless locked down; its room is the
+        // minimum right padding
+        const peek = entry === this._ap._passwordEntry && !!entry.show_peek_icon;
+        const peekChanged = peek !== !!this._theme.peek;
+        this._theme.peek = peek;
+        // the hint's text, not its label (GNOME 51+ pads the label)
+        const hint = entry.hint_actor instanceof St.Label ? entry.hint_actor.clutter_text : entry.hint_actor;
+        const w = ct.text.length ? ct.get_preferred_width(-1)[1] : hint?.get_preferred_width(-1)[1] ?? 0;
+        if (this._theme.centerEntry(w, ct.text.length > 0) || peekChanged)
             this._styleEntries();
     }
 
@@ -1360,27 +1520,40 @@ export default class AlgdmExtension extends Extension {
     }
 
     _updateSessionName() {
-        const smb = this._dialog?._sessionMenuButton;
-        if (!smb || !this._theme)
+        if (!this._theme)
             return;
-        const item = smb._items.get(smb._activeSessionId);
-        this._theme.setSessionName(item?.label?.text ?? '');
+        this._theme.setSessionName(this._sessions().find(x => x.active)?.name ?? '');
+    }
+
+    // GNOME 51+: the login options menu's session section name (the last section)
+    _sessionSection() {
+        const order = this._dialog?._authMenuButton?.sectionOrder ?? [];
+        const name = GLib.dgettext('gnome-shell', 'Session Type');
+        return order.includes(name) ? name : order.at(-1);
     }
 
     // GDM's session list (the gear menu): [{id, name, active}]
     _sessions() {
-        const smb = this._dialog?._sessionMenuButton;
-        if (!smb)
+        const smb = this._dialog?._sessionMenuButton, amb = this._dialog?._authMenuButton;
+        if (smb)
+            return [...smb._items].map(([id, item]) => ({id, name: item.label?.text ?? id, active: id === smb._activeSessionId}));
+        if (!amb?.getItems)
             return [];
-        return [...smb._items].map(([id, item]) => ({id, name: item.label?.text ?? id, active: id === smb._activeSessionId}));
+        const sectionName = this._sessionSection(), active = amb.getActiveItem({sectionName});
+        return amb.getItems({sectionName}).map(it => ({id: it.id, name: it.name ?? it.id, active: it.id === active?.id}));
     }
 
     _selectSession(id) {
-        const smb = this._dialog._sessionMenuButton;
-        if (!smb._items.has(id))
-            return;
-        smb.setActiveSession(id);
-        smb.emit('session-activated', id);
+        const smb = this._dialog._sessionMenuButton, amb = this._dialog._authMenuButton;
+        if (smb) {
+            if (!smb._items.has(id))
+                return;
+            smb.setActiveSession(id);
+            smb.emit('session-activated', id);
+        } else if (amb?.setActiveItem) {
+            // GNOME selects the session in GDM on 'active-item-changed'
+            amb.setActiveItem({sectionName: this._sessionSection(), id});
+        }
     }
 
     _submit() {
@@ -1400,9 +1573,10 @@ export default class AlgdmExtension extends Extension {
     // Development only (algdm preview): screenshot and sample text.
     _showTestPrompt() {
         this._dialog._showPrompt();
-        this._ap._updateEntry(true);
-        this._ap.setQuestion('Password');
-        this._ap.updateSensitivity(true);
+        const ap = this._ap, legacy = !!ap._updateEntry;  // GNOME 51 dropped _updateEntry, takes {sensitive}
+        ap._updateEntry?.(true);
+        ap.setQuestion('Password');
+        ap.updateSensitivity(legacy ? true : {sensitive: true});
     }
 
     // Development only (algdm preview): every visible text and icon of the theme layer with its box on
@@ -1436,6 +1610,21 @@ export default class AlgdmExtension extends Extension {
             a.get_children().forEach(walk);
         };
         walk(this._ui);
+        // the GNOME prompt: the field and its row siblings
+        const ap = this._ap;
+        if (ap) {
+            box('prompt', ap);
+            ap._mainBox?.get_children().filter(a => a.visible)
+                .forEach((a, i) => box(`prompt:${i}:${a.constructor.name}${a === ap._entry ? ':entry' : ''}`, a));
+            const peek = ap._passwordEntry?.get_secondary_icon?.();
+            if (peek?.visible)
+                box('peek', peek);
+            const ct = ap._entry.clutter_text, hint = ap._entry.hint_actor;
+            if (ct.text)
+                text(`entry:${ct.text}`, ct);
+            else if (hint?.visible && hint instanceof St.Label)
+                text(`hint:${hint.text}`, hint.clutter_text);
+        }
     }
 
     _runTestHooks() {

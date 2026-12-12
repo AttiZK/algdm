@@ -848,7 +848,7 @@ const LAYOUTS = {
   'river': {
     clockPosX: 8.3, clockPosY: 13.9, clockSize: 104, dateSize: 14, clockLine: 1.25, dateLine: 1.3, clockGap: 2, dateX: 0, dateY: 50,
     userPosX: 8.3, userPosY: 53.8, boxW: 380, labelSize: 10, labelGap: 4, nameSize: 40, nameGap: 40,
-    entryH: 50, entrySize: 22, placeholderSize: 12, charSpacing: 10, pwOffsetY: 0, submitSize: 11, submitSpacing: 3, entryPadL: 15, entryPadR: 15, entryRadius: 16, entryBorder: 1, msgGap: 12, msgSize: 13,
+    entryH: 50, entrySize: 22, placeholderSize: 12, charSpacing: 10, pwOffsetY: 0, submitSize: 11, submitSpacing: 3, entryPadL: 15, entryPadR: 36, entryRadius: 16, entryBorder: 1, msgGap: 12, msgSize: 13,
     barPosX: 8.3, barPosY: 84.3, gearSize: 20, barSize: 14, notListedGap: 16,
     overlayOpacity: 0, ...OVERLAY_LAYOUT, ...AVATAR_LAYOUT, ...INDICATOR_LAYOUT,
     widgetPosX: 71.9, widgetPosY: 14.8, widgetW: 380, widgetSize: 13, widgetBorder: 0, widgetRadius: 25,
@@ -927,6 +927,9 @@ const CHAR_NAMES = {'✦': 'star (4-pointed)', '✧': 'star, outline', '★': 's
 
 // Sliders: [key, label, min, max, group, step, unit]  group: bg | lock | avatar | (empty = layout)
 // *PosX / *PosY / barW are % of the screen (0.1 steps)
+// GNOME's show-password icon in the field (1080p px), as themes.js PEEK; its room is the minimum right padding
+const PEEK = {size: 16, inset: 12, gap: 8};
+const PEEK_NEED = PEEK.inset + PEEK.size + PEEK.gap;
 const SLIDERS = {
   'river': [
     ['overlayOpacity', 'Darkening', 0, 100, 'bg', 1, '%'],
@@ -977,7 +980,7 @@ const SLIDERS = {
     ['submitSize', 'Submit button – size', 6, 40],
     ['submitSpacing', 'Submit button – character spacing', 0, 40],
     ['entryPadL', 'Padding – left', 0, 120],
-    ['entryPadR', 'Padding – right', 0, 120],
+    ['entryPadR', 'Padding – right', PEEK_NEED, 120],  // the show-password icon's room at least
     ['entryRadius', 'Border radius', 0, 100, '', 1, '%'],
     ['entryBorder', 'Border width (0 = none)', 0, 8, '', 0.5, ''],
     ['msgGap', 'Password error message – gap to password field', 0, 40],
@@ -1361,6 +1364,11 @@ const hexRgba = (hex, a) => { const n = parseInt(hex.slice(1), 16); return `rgba
 const col = (cat, mul = 1) => { const st = state.style[state.theme]; return hexRgba(st.colors[cat], +(st.opacity[cat] / 100 * mul).toFixed(3)); };
 // blinking cursor at the next character (null when off)
 // cursor width (themes.js cursorShape), 0 when off
+const PEEK_SVG = '<svg viewBox="0 0 16 16" width="100%" height="100%" fill="currentColor" aria-hidden="true" style="display:block"><path fill-rule="evenodd" d="M8 3C4.4 3 1.6 5.6.5 8c1.1 2.4 3.9 5 7.5 5s6.4-2.6 7.5-5C14.4 5.6 11.6 3 8 3zm0 1.8a3.2 3.2 0 1 1 0 6.4 3.2 3.2 0 0 1 0-6.4z"/><circle cx="8" cy="8" r="1.8"/></svg>';
+function peekSpec(s) {
+  const size = snapG(PEEK.size * s), inset = snapG(PEEK.inset * s);
+  return {size, inset, need: inset + size + snapG(PEEK.gap * s)};
+}
 function cursorW(fs) {
   const k = state.style[state.theme].cursor;
   return k === 'bar' ? Math.max(2, snapG(fs * 0.09)) : k === 'underscore' || k === 'block' ? fs * 0.6 : 0;
@@ -1699,13 +1707,19 @@ function indBox(L, st, col) {
 // (as themes.js indicatorSpecs); indX turns it into % from the left and back
 const indX = (align, x) => align === 'right' ? 100 - x : x;
 const indPos = {};  // last rendered position of each button (% of the screen), to start "own position" from there
+// input sources GNOME's keyboard button counts (it shows with two or more): the login screen takes the
+// system's keyboard layouts (localectl), the lock screen the user's (Settings → Keyboard); -1 = unknown
+const inputSources = lock => (lock ? window.SYSTEM_INPUT_SOURCES : window.LOGIN_INPUT_SOURCES) ?? -1;
 function renderIndicators(ctx) {
   const {W, H, ui, L} = ctx, st = state.style[state.theme];
+  const nSrc = inputSources(ctx.lock);
   const kbdName = (String(locale()).split('-')[0] || 'en').toLowerCase();
   const auto = [];
   const free = [];
   for (const [key, title] of INDICATORS) {
     if (!st[key] && partPreview !== 'ind-all') continue;  // editing what all four share: all shown
+    // as GNOME: no keyboard button with one input source, except while it is being edited
+    if (key === 'kbd' && nSrc >= 0 && nSrc < 2 && partPreview !== 'ind-all' && !(sel === 'topbar' && selKey === 'kbd')) continue;
     // as extension.js: GNOME sizes × Scale in proportion to the screen (sysUnit), lengths on the grid,
     // icon sizes in whole layer px
     const u = v => snapG(v * sysUnit(L)), iu = v => lpx(v * sysUnit(L));  // one size for all four (qsScale)
@@ -1807,7 +1821,10 @@ function centerEntry(entry, align, fw, min, reserve, curRes) {
   if (align === 'left') return;
   const fix = () => {
     let w = 0;
-    for (const c of entry.children) { const cs = getComputedStyle(c); w += c.offsetWidth + parseFloat(cs.marginLeft) + parseFloat(cs.marginRight); }
+    for (const c of entry.children) {
+      if (c.classList.contains('peek')) continue;  // positioned in the padding, not in the text row
+      const cs = getComputedStyle(c); w += c.offsetWidth + parseFloat(cs.marginLeft) + parseFloat(cs.marginRight);
+    }
     const max = fw - reserve - w - (shownPw().length ? 0 : curRes);
     entry.style.paddingLeft = px(snapG(Math.max(min, align === 'right' ? max : Math.min((fw - w) / 2, max))));
   };
@@ -1995,7 +2012,7 @@ function renderRiver(ctx) {
 
   // button at the entry's right end; hidden until typing
   const go = submitEl(s, L);
-  const padL = L.entryPadL * s, padR = L.entryPadR * s;
+  const pk = peekSpec(s), padL = L.entryPadL * s, padR = Math.max(L.entryPadR * s, pk.need);
   // outside the field, after its right edge (the right text inset does not move it)
   Object.assign(go.style, {top: px(entryTop), height: px(entryH), left: px(left + boxW + 16 * s),
     opacity: shownPw().length ? st.opacity.arrow / 100 : 0, transition: 'opacity .35s cubic-bezier(.25,1,.5,1)', display: st.submitOn ? 'flex' : 'none'});
@@ -2024,6 +2041,11 @@ function renderRiver(ctx) {
     if (partPreview === 'placeholder') hint.classList.add('parthi');
     entry.append(hint);
   }
+  // GNOME's show-password icon, inside the right padding (themes.js peekSpec)
+  const peek = el('div', {position: 'absolute', right: px(pk.inset), top: '50%', transform: 'translateY(-50%)', width: px(pk.size), height: px(pk.size),
+    color: col('password'), pointerEvents: 'none', lineHeight: 0}, '', 'peek');  // no text line: the icon must not sit on the field font's baseline
+  peek.innerHTML = PEEK_SVG;
+  entry.append(peek);
   entry.onclick = focusInput;
   ui.insertBefore(entry, go);
   const cw = cursorW(L.entrySize * s);
@@ -3333,10 +3355,14 @@ function indicatorsField() {
     syncA();
     const anch = field('Alignment', ALIGN_NAMES[BS(t)[`${key}Align`]].toLowerCase(), aseg, el('p', {}, 'The edge or center the horizontal position refers to: left is measured from the left edge, right from the right edge. The button grows with the system’s icons (Bluetooth, Night Light…): that edge stays put, the button grows away from it.', 'hint'));
     // the keyboard button follows the input sources live, so it can stay on with one source
-    const nSrc = window.SYSTEM_INPUT_SOURCES ?? -1;
-    const kbdNow = key !== 'kbd' || nSrc < 0 ? '' : nSrc < 2
-      ? ' This computer has one input source now, so the button stays hidden; it appears by itself when you add another (Settings → Keyboard), no new Apply needed.'
-      : ` This computer has ${nSrc} input sources, so the button shows.`;
+    const lockScr = state.mode === 'lock', nSrc = inputSources(lockScr);
+    const kbdNow = key !== 'kbd' || nSrc < 0 ? '' : lockScr
+      ? (nSrc < 2
+        ? ' You have one input source now, so the button stays hidden; it appears by itself when you add another (Settings → Keyboard), no new Apply needed.'
+        : ` You have ${nSrc} input sources, so the button shows.`)
+      : ' The login screen uses the system’s keyboard layouts, not yours.' + (nSrc < 2
+        ? ' The system has one now, so the button stays hidden here (shown only while you edit it). Add another to show it, e.g. sudo localectl set-x11-keymap hu,us'
+        : ` The system has ${nSrc}, so the button shows.`);
     box.append(el('p', {}, note + kbdNow, 'hint'), freeLab, anch, pos, ...(key === 'qs' ? [sliderRow('qsGap')] : []));
     sync();
     const one = partBlock('ind-one', `This button: ${title}`);
