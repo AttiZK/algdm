@@ -94,7 +94,11 @@ export class VideoBackground {
         // the greeter has no accessibility bus; the player has nothing to read out anyway
         launcher.setenv('GTK_A11Y', 'none', true);
         // no GDK_DISABLE=dmabuf (it saved ~0.45 s of DMABuf negotiation): since GTK 4.24 the video stays
-        // black without DMABuf
+        // black without DMABuf. The GL renderer instead of Vulkan (~0.2 s less to the first frame, same
+        // colors, same CPU load) and no portals (GTK waits for the settings portal at init, ~0.25 s;
+        // the player reads no settings) bring it under the old start time.
+        launcher.setenv('GDK_DISABLE', 'vulkan', true);
+        launcher.setenv('GDK_DEBUG', 'no-portals', true);
         if (Main.sessionMode.isGreeter)
             this._useRegistry(launcher);
         this._t0 = GLib.get_monotonic_time();
