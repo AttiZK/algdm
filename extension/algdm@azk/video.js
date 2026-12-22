@@ -93,10 +93,8 @@ export class VideoBackground {
         const launcher = new Gio.SubprocessLauncher({flags: Gio.SubprocessFlags.STDOUT_SILENCE});
         // the greeter has no accessibility bus; the player has nothing to read out anyway
         launcher.setenv('GTK_A11Y', 'none', true);
-        // GTK's video sink would negotiate DMABuf frames: it walks every format/modifier pair several
-        // times before the first frame (~0.45 s). Without it the frames go to GL directly: same picture,
-        // same CPU load, the video shows that much sooner
-        launcher.setenv('GDK_DISABLE', 'dmabuf', true);
+        // no GDK_DISABLE=dmabuf (it saved ~0.45 s of DMABuf negotiation): since GTK 4.24 the video stays
+        // black without DMABuf
         if (Main.sessionMode.isGreeter)
             this._useRegistry(launcher);
         this._t0 = GLib.get_monotonic_time();
